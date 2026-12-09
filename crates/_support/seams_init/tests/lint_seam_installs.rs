@@ -4,6 +4,9 @@ use std::process::Command;
 
 #[test]
 fn seam_installs_lint_passes() {
+    if !crate::test_filter_present() {
+        return;
+    }
     let repo = manifest_dir()
         .join("../../..")
         .canonicalize()

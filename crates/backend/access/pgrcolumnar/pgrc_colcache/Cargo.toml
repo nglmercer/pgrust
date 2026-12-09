@@ -5,6 +5,9 @@ edition.workspace = true
 publish.workspace = true
 autotests = false
 
+[lib]
+test = false
+
 # C1 (pgrc-plans/C1.md): the process-wide images of the pgrcolumnar companion
 # heaps (segments and the tombstone heap), kept current by pgrc_marks, and the
 # per-statement views over them. Sits above pgrc_front; tableam depends on it
@@ -40,6 +43,7 @@ types_storage = { path = "../../../../_support/types/types_storage" }
 types_tuple = { path = "../../../../_support/types/types_tuple" }
 
 [dev-dependencies]
+test_registry = { path = "../../../../_support/test_registry" }
 # K1 L6: tests/compacted_keying.rs builds compaction outputs with the real map builder.
 pgrc_compact = { path = "../pgrc_compact" }
 # C1 L5c: tests/view_key.rs publishes part-less generations (their StatsState) into the in-process catalog.

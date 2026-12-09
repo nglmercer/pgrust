@@ -75,29 +75,21 @@ extern "C" {
     fn SSL_clear_options(ssl: *mut openssl_sys::SSL, op: u64) -> u64;
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[inline]
 fn errno() -> i32 {
-    // SAFETY: reads this thread's errno.
-    unsafe { *libc::__error() }
+    pg_errno::errno()
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
-fn errno() -> i32 {
-    // SAFETY: reads this thread's errno.
-    unsafe { *libc::__errno_location() }
+
+
+
+#[inline]
+fn set_errno(value: i32) {
+    pg_errno::set_errno(value);
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-fn set_errno(v: i32) {
-    // SAFETY: writes this thread's errno.
-    unsafe { *libc::__error() = v }
-}
 
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
-fn set_errno(v: i32) {
-    // SAFETY: writes this thread's errno.
-    unsafe { *libc::__errno_location() = v }
-}
+
 
 // cert_cb's bookkeeping (fe-secure-openssl.c): whether the server asked for
 // a client certificate and whether one was on hand to send.

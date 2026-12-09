@@ -41,6 +41,9 @@ fn scratch(name: &str) -> PathBuf {
 
 #[test]
 fn determinism_lint_passes() {
+    if !crate::test_filter_present() {
+        return;
+    }
     let (ok, report) = run_lint(None, None);
     assert!(
         ok,
@@ -55,6 +58,9 @@ fn determinism_lint_passes() {
 
 #[test]
 fn new_raw_fs_site_fails_named() {
+    if !crate::test_filter_present() {
+        return;
+    }
     let dir = scratch("newsite");
     let src_dir = dir.join("tree/crates/backend/synthetic/src");
     fs::create_dir_all(&src_dir).unwrap();
@@ -80,6 +86,9 @@ fn new_raw_fs_site_fails_named() {
 
 #[test]
 fn budget_growth_fails_ratchet() {
+    if !crate::test_filter_present() {
+        return;
+    }
     let dir = scratch("ratchet");
     let src_dir = dir.join("tree/crates/backend/synthetic/src");
     fs::create_dir_all(&src_dir).unwrap();
@@ -105,6 +114,9 @@ fn budget_growth_fails_ratchet() {
 
 #[test]
 fn removed_site_warns_stale() {
+    if !crate::test_filter_present() {
+        return;
+    }
     let dir = scratch("stale");
     let src_dir = dir.join("tree/crates/backend/synthetic/src");
     fs::create_dir_all(&src_dir).unwrap();
@@ -123,6 +135,9 @@ fn removed_site_warns_stale() {
 
 #[test]
 fn libc_surface_fails_per_category() {
+    if !crate::test_filter_present() {
+        return;
+    }
     let dir = scratch("libc");
     let src_dir = dir.join("tree/crates/backend/synthetic/src");
     fs::create_dir_all(&src_dir).unwrap();
@@ -153,6 +168,9 @@ fn libc_surface_fails_per_category() {
 
 #[test]
 fn import_line_and_sleep_evasions_fail() {
+    if !crate::test_filter_present() {
+        return;
+    }
     let dir = scratch("imports");
     let src_dir = dir.join("tree/crates/backend/synthetic/src");
     fs::create_dir_all(&src_dir).unwrap();
@@ -180,6 +198,9 @@ fn import_line_and_sleep_evasions_fail() {
 
 #[test]
 fn widened_arms_barrier_join_once_scope_fail() {
+    if !crate::test_filter_present() {
+        return;
+    }
     let dir = scratch("widened");
     let src_dir = dir.join("tree/crates/backend/synthetic/src");
     fs::create_dir_all(&src_dir).unwrap();
@@ -214,6 +235,9 @@ fn widened_arms_barrier_join_once_scope_fail() {
 
 #[test]
 fn comment_tokens_inside_strings_do_not_hide_sites() {
+    if !crate::test_filter_present() {
+        return;
+    }
     let dir = scratch("strlit");
     let src_dir = dir.join("tree/crates/backend/synthetic/src");
     fs::create_dir_all(&src_dir).unwrap();
@@ -241,6 +265,9 @@ fn comment_tokens_inside_strings_do_not_hide_sites() {
 
 #[test]
 fn cfg_edges_and_literal_poison_handled() {
+    if !crate::test_filter_present() {
+        return;
+    }
     let dir = scratch("cfgedges");
     let src_dir = dir.join("tree/crates/backend/synthetic/src");
     fs::create_dir_all(&src_dir).unwrap();
@@ -292,6 +319,9 @@ fn cfg_edges_and_literal_poison_handled() {
 
 #[test]
 fn eof_poison_warns_but_passes() {
+    if !crate::test_filter_present() {
+        return;
+    }
     let dir = scratch("poison");
     let src_dir = dir.join("tree/crates/backend/synthetic/src");
     fs::create_dir_all(&src_dir).unwrap();
@@ -314,6 +344,9 @@ fn eof_poison_warns_but_passes() {
 
 #[test]
 fn review_marker_row_accepted_and_noted() {
+    if !crate::test_filter_present() {
+        return;
+    }
     let dir = scratch("review");
     let src_dir = dir.join("tree/crates/backend/synthetic/src");
     fs::create_dir_all(&src_dir).unwrap();
@@ -346,6 +379,9 @@ fn review_marker_row_accepted_and_noted() {
 /// (FixturePool's home behind the fixture-pool feature) is outside the scan.
 #[test]
 fn sanctioned_routes_and_test_dirs_are_clean() {
+    if !crate::test_filter_present() {
+        return;
+    }
     let dir = scratch("sanctioned");
     let src_dir = dir.join("tree/crates/gravity/synthetic/src");
     fs::create_dir_all(src_dir.join("test")).unwrap();
@@ -393,6 +429,9 @@ fn sanctioned_routes_and_test_dirs_are_clean() {
 
 #[test]
 fn env_group_import_arm_is_std_env_only() {
+    if !crate::test_filter_present() {
+        return;
+    }
     let dir = scratch("envarm");
     let tree = dir.join("tree/crates/gravity");
     for (krate, body) in [

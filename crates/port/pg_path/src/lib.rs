@@ -503,16 +503,7 @@ fn errno() -> i32 {
 }
 
 fn set_errno(value: i32) {
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
-    // SAFETY: writing the calling thread's errno slot.
-    unsafe {
-        *libc::__error() = value;
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd")))]
-    // SAFETY: writing the calling thread's errno slot.
-    unsafe {
-        *libc::__errno_location() = value;
-    }
+    pg_errno::set_errno(value);
 }
 
 /// `%m` as elog expands it: strerror(errnum).

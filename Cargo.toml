@@ -33,7 +33,6 @@ members = [
     "crates/_support/mempolicy",
     "crates/_support/fp_contract",
     "crates/_support/pg_qsort",
-    "crates/_support/jit_deform",
     "crates/_support/types/datum",
     "crates/_support/seam_core",
     "crates/_support/pgsync",
@@ -41,6 +40,7 @@ members = [
     "crates/_support/cancelpoll",
     "crates/_support/leader_tls",
     "crates/_support/test_boot",
+    "crates/_support/test_registry",
     "crates/_support/types/types_tuple",
     "crates/_support/types/types_trigger",
     "crates/_support/types/types_trigger_call",
@@ -86,6 +86,7 @@ members = [
     "crates/_support/types/types_resowner",
     "crates/_support/types/types_slot",
     "crates/port/crc32c",
+    "crates/port/pg_errno",
     "crates/port/pg_path",
     "crates/backend/libpq/libpq_pqsignal",
     "crates/backend/storage/ipc/latch_seams",
@@ -292,6 +293,7 @@ members = [
     "crates/bin/pg_combinebackup",
     "crates/bin/pg_walsummary",
     "crates/bin/psql",
+    "crates/bin/xtask",
     "crates/backend/access/transam/xlogutils",
     "crates/backend/access/table/tableam_vocab",
     "crates/backend/access/table/tableam",
@@ -495,7 +497,6 @@ members = [
     "crates/backend/nodes/outfuncs",
     "crates/backend/nodes/readfuncs",
     "crates/backend/nodes/queryjumble",
-    "crates/backend/catalog/objectaccess",
     "crates/backend/catalog/pg_attrdef",
     "crates/backend/catalog/pg_constraint",
     "crates/backend/catalog/pg_inherits",
@@ -950,7 +951,7 @@ members = [
 # inherit with `workspace = true`; they may add `optional` or extra features,
 # but not another version. Internal path dependencies deliberately stay local:
 # they do not duplicate registry packages and centralizing them would only add
-# indirection. scripts/check-workspace-deps.py --enforce is the tripwire.
+# indirection. `cargo xtask check workspace-deps --enforce` is the tripwire.
 libc = "0.2.189"
 rustc-hash = { version = "2", default-features = false }
 allocator-api2 = { version = "0.2", default-features = false, features = ["alloc"] }
@@ -987,6 +988,7 @@ pkg-config = "0.3"
 serde_json = "1"
 shuttle = "0.9"
 snap = "1"
+toml = "1.2.2"
 
 [workspace.package]
 edition = "2021"
@@ -1085,7 +1087,10 @@ strip = false
 # Eighth (macfix 2026-10-21, macOS only): c_src/mimalloc/v3/src/prim/osx/alloc-override-zone.c gives the malloc zone's
 # introspection table the `reinit_lock` hook a version >= 9 zone must have (libmalloc's fork child handler calls it
 # unchecked; NULL crashed every fork() on macOS 26). The file is compiled only for Apple targets.
-# A mimalloc bump ports all eight.
+# Ninth (Android/Termux exit, Android only): c_src/mimalloc/v3/src/init.c skips `_mi_auto_process_done` when mimalloc
+# overrides malloc. LLVM's emulated TLS can still malloc during TLS teardown after the destructor; if the allocator is
+# already shut down, `__emutls_get_address` aborts what should be a clean exit. Process death performs the final reclaim.
+# A mimalloc bump ports all nine.
 # allocator-api2 0.2.21 as published, vendored so its Vec grow path can carry std's inline attributes (one out-of-line grow
 # per element type and one cold finish_grow per allocator, instead of the whole path inlined at every push / reserve site).
 [patch.crates-io]

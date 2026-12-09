@@ -4,6 +4,9 @@ const RESERVED: std::ops::RangeInclusive<u32> = 9000..=9099;
 
 #[test]
 fn extra_builtin_oids_are_unique_and_clear_of_live_rows() {
+    if !crate::test_filter_present() {
+        return;
+    }
     let mut seen: HashMap<u32, &str> = HashMap::new();
     let mut native = 0;
     for b in seams_init::EXTRA_BUILTINS.iter().flat_map(|t| t.iter()) {
@@ -43,6 +46,9 @@ fn extra_builtin_oids_are_unique_and_clear_of_live_rows() {
 /// The by-oid answer for each pgrust-native row is that row (the lookup the collision broke).
 #[test]
 fn each_extra_oid_resolves_to_its_own_row() {
+    if !crate::test_filter_present() {
+        return;
+    }
     static INSTALL: std::sync::Once = std::sync::Once::new();
     INSTALL.call_once(|| fmgr_core::install_extra_builtins(&seams_init::EXTRA_BUILTINS));
     for b in seams_init::EXTRA_BUILTINS

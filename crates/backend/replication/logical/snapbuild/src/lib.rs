@@ -143,16 +143,11 @@ fn lsn_hi(lsn: XLogRecPtr) -> u32 {
     (lsn >> 32) as u32
 }
 
-#[cfg(target_os = "macos")]
+#[inline]
 fn clear_errno() {
-    // SAFETY: libc returns this thread's errno slot.
-    unsafe { *libc::__error() = 0 };
+    pg_errno::set_errno(0);
 }
-#[cfg(not(target_os = "macos"))]
-fn clear_errno() {
-    // SAFETY: libc returns this thread's errno slot.
-    unsafe { *libc::__errno_location() = 0 };
-}
+
 
 // SnapBuildSerialize's write (snapbuild.c:1653-1663): errno is cleared before
 // the single write(); a short write that leaves errno unset is ENOSPC.

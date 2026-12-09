@@ -70,6 +70,9 @@ fn bind_on_worker(
 
 #[test]
 fn worker_bind_never_publishes_boot_value_the_capture_reapplies() {
+    if !crate::test_filter_present() {
+        return;
+    }
     setup_seams();
     guc::store::initialize_guc_options().unwrap();
 

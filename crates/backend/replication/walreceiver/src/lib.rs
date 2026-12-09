@@ -721,16 +721,11 @@ fn XLogWalRcvProcessMsg(msg_type: u8, buf: &[u8], tli: TimeLineID) -> PgResult<(
     }
 }
 
-#[cfg(target_os = "macos")]
+#[inline]
 fn errno_location() -> *mut libc::c_int {
-    // SAFETY: libc returns this thread's errno slot.
-    unsafe { libc::__error() }
+    unsafe { pg_errno::errno_location() }
 }
-#[cfg(not(target_os = "macos"))]
-fn errno_location() -> *mut libc::c_int {
-    // SAFETY: libc returns this thread's errno slot.
-    unsafe { libc::__errno_location() }
-}
+
 
 fn set_errno(value: i32) {
     // SAFETY: writes this thread's errno slot.
