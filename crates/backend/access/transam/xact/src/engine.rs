@@ -31,7 +31,7 @@ fn RecordTransactionCommit(xp: XsPtr) -> PgResult<TransactionId> {
                     }
                 });
             }));
-            core::mem::ManuallyDrop::new(MemoryContext::new("RecordTransactionCommit"))
+            core::mem::ManuallyDrop::new(MemoryContext::new_start_small("RecordTransactionCommit"))
         });
         let out = RecordTransactionCommitGuts(xp, scratch.mcx());
         // An Err escaping the commit critical section (still open: the guts
@@ -195,7 +195,9 @@ fn RecordTransactionCommitGuts(xp: XsPtr, mcx: mcx::Mcx<'_>) -> PgResult<Transac
 
     latest_xid = transam_seams::transaction_id_latest::call(xid, &children);
 
-    // C SyncRepWaitForLSN no-ops without sync standbys; syncrep unported.
+    // C CommitTransaction: wait for synchronous replication after local
+    // commit/flush; SyncRepWaitForLSN fast-exits when sync rep is unrequested
+    // or no sync standbys are defined (syncrep.c:1566).
     if wrote_xlog && mark_xid_committed && syncrep_seams::sync_rep_wait_for_lsn::is_installed() {
         syncrep_seams::sync_rep_wait_for_lsn::call(xlog_seams::xact_last_rec_end::call(), true)?;
     }
@@ -414,6 +416,9 @@ fn StartTransaction(xp: XsPtr) -> PgResult<()> {
 }
 
 fn CommitTransaction(xp: XsPtr) -> PgResult<()> {
+    if let Some(err) = init_small::instaux::ha_write_gate_error() {
+        return Err(err);
+    }
     let is_parallel_worker = cur_block_state() == TBLOCK_PARALLEL_INPROGRESS;
 
     if is_parallel_worker {
@@ -613,6 +618,9 @@ fn CommitTransaction(xp: XsPtr) -> PgResult<()> {
 }
 
 fn PrepareTransaction(xp: XsPtr) -> PgResult<()> {
+    if let Some(err) = init_small::instaux::ha_write_gate_error() {
+        return Err(err);
+    }
     let xid = GetCurrentTransactionId()?;
     debug_assert!(!IsInParallelMode());
 

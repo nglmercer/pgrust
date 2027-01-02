@@ -6,7 +6,7 @@ use types_error::{
     ErrorLocation, PgResult, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERROR, FATAL,
 };
 
-use crate::process::{loc, ValidatePgVersion};
+use crate::process::{loc, ValidatePgVersion, ValidatePgrustFormat};
 
 // make_absolute_path (port/path.c): prepend cwd and canonicalize. A
 // getcwd() failure is the backend's elog(ERROR, "could not get current
@@ -90,7 +90,11 @@ pub fn checkDataDir() -> PgResult<()> {
             .finish(loc(361, "checkDataDir"))?;
     }
 
-    if st.st_mode & libc::S_IFMT != libc::S_IFDIR {
+    // Test the file-type bits in libc's native mode_t (u16 on macOS, u32 on
+    // Linux), then widen once for the shared u32 permission masks below.
+    let st_mode = st.st_mode;
+    let mode: u32 = st_mode as _;
+    if st_mode & libc::S_IFMT != libc::S_IFDIR {
         ereport(FATAL)
             .errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE)
             .errmsg(format!(
@@ -112,7 +116,7 @@ pub fn checkDataDir() -> PgResult<()> {
             .finish(loc(385, "checkDataDir"))?;
     }
 
-    if st.st_mode & PG_MODE_MASK_GROUP != 0 {
+    if mode & PG_MODE_MASK_GROUP != 0 {
         ereport(FATAL)
             .errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE)
             .errmsg(format!(
@@ -122,7 +126,7 @@ pub fn checkDataDir() -> PgResult<()> {
             .finish(loc(405, "checkDataDir"))?;
     }
 
-    let mask = set_data_directory_create_perm(st.st_mode);
+    let mask = set_data_directory_create_perm(mode);
     // SAFETY: umask is async-signal-safe and process-global by design here.
     // wasm32: no umask on WASI (files carry no mode bits); the create-mode
     // globals above still record the owner/group decision for lock files.
@@ -134,5 +138,6 @@ pub fn checkDataDir() -> PgResult<()> {
     let _ = mask;
     g::set_data_directory_mode(fd::vfd::pg_dir_create_mode() as i32);
 
-    ValidatePgVersion(data_dir)
+    ValidatePgVersion(data_dir)?;
+    ValidatePgrustFormat(data_dir)
 }

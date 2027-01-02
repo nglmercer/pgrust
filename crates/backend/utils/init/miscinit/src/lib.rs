@@ -17,6 +17,7 @@ use types_error::{PgError, PgResult};
 mod datadir;
 mod guard;
 mod lockfile;
+pub mod pgrust_format;
 mod preload;
 mod process;
 mod userid;
@@ -24,8 +25,8 @@ mod userid;
 pub use datadir::{checkDataDir, make_absolute_path, SetDataDir};
 pub use guard::SecContextGuard;
 pub use lockfile::{
-    AddToDataDirLockFile, CreateDataDirLockFile, CreateSocketLockFile, RecheckDataDirLockFile,
-    TouchSocketLockFiles, UnlinkLockFiles,
+    AddToDataDirLockFile, AddToDataDirLockFileStrict, CreateDataDirLockFile, CreateSocketLockFile,
+    RecheckDataDirLockFile, TouchSocketLockFiles, UnlinkLockFiles,
 };
 pub use preload::{
     process_shared_preload_libraries, process_shared_preload_libraries_done,
@@ -36,7 +37,7 @@ pub use preload::{
 pub use process::{
     ChangeToDataDir, InitPostmasterChild, InitProcessGlobals, InitProcessLocalLatch,
     InitReusedPostmasterChild, InitStandaloneProcess, LocalLatchReleaseGuard,
-    SwitchBackToLocalLatch, SwitchToSharedLatch, ValidatePgVersion,
+    SwitchBackToLocalLatch, SwitchToSharedLatch, ValidatePgVersion, ValidatePgrustFormat,
 };
 pub use userid::*;
 
@@ -44,6 +45,14 @@ pub(crate) const MISCINIT_C: &str = "src/backend/utils/init/miscinit.c";
 // The datadir PG_VERSION file contract; the number itself has ONE source of
 // truth (guc_tables::consts, the dl-verstring ruling 2026-08-06).
 pub(crate) const PG_VERSION: &str = guc_tables::consts::PG_COMPAT_VERSION;
+
+// Version drift guard: guc_tables::consts owns the SQL-visible server version
+// (`server_version` / `server_version_num`), while types_core::fmgr carries the
+// FMGR-side copy for PG_MODULE_MAGIC's ABI version (`PG_VERSION_NUM / 100`)
+// and auth-oauth's validator `sversion`. Both must name PostgreSQL 18.6
+// (180006); miscinit is the lowest common dependent of the two, so a mismatch
+// fails the build here.
+const _: () = assert!(guc_tables::consts::PG_VERSION_NUM == types_core::fmgr::PG_VERSION_NUM);
 
 thread_local! {
     static MODE: Cell<ProcessingMode> = const { Cell::new(ProcessingMode::InitProcessing) };
@@ -145,8 +154,10 @@ pub fn set_client_connection_info(authn_id: Option<&str>, auth_method: UserAuth)
 // out &'static str on process-lifetime worker threads that re-run the
 // initialization per task, so the storage is interned per distinct value
 // (bounded by the number of distinct identities) instead of leaked per call.
-static INTERNED: pgsync::Mutex<std::collections::BTreeSet<&'static str>> =
-    pgsync::Mutex::new(std::collections::BTreeSet::new());
+pgsync::process_global! {
+    static INTERNED: pgsync::Mutex<std::collections::BTreeSet<&'static str>> =
+        pgsync::Mutex::new(std::collections::BTreeSet::new());
+}
 
 pub(crate) fn intern_static(s: &str) -> &'static str {
     let mut set = INTERNED.lock().unwrap_or_else(|e| e.into_inner());

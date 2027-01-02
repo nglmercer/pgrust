@@ -75,7 +75,12 @@ pub fn evaluate_expr<'mcx>(
     // result is copied out; intermediates never accumulate in the caller's.
     let tmp = mcx.context().new_child("evaluate_expr");
     let tmcx = tmp.mcx();
-    let state = exec_init_expr(tmcx, Some(expr), ParamBind::NONE)?.expect("expr is Some");
+    let Some(state) = exec_init_expr(tmcx, Some(expr), ParamBind::NONE)? else {
+        return Err(Box::new(
+            types_error::PgError::error("evaluate_expr: expression produced no program")
+                .with_sqlstate(types_error::ERRCODE_INTERNAL_ERROR),
+        ));
+    };
     evaluate_prepared_expr(
         mcx,
         tmcx,
@@ -117,26 +122,18 @@ pub fn evaluate_prepared_expr<'mcx, 't>(
         // expanded object or a packed header, since the plan tree outlives
         // the evaluation context (and, for cached plans, the TOAST value).
         let p = r.value.as_usize() as *const u8;
-        // SAFETY: non-null by-ref varlena result: a live image of
-        // varsize_any bytes (TOAST pointers included).
-        let raw = unsafe { core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p)) };
+        // non-null by-ref varlena result: a live image of varsize_any bytes
+        // (TOAST pointers included).
+        let raw = steps::datum_image_bytes(p);
         let img = detoast_seams::detoast_attr::call(mcx, raw)?;
         datum::Datum::from_usize(img.leak().as_ptr() as usize)
     } else {
         let p = r.value.as_usize() as *const u8;
-        // SAFETY: non-null by-ref result datum: typlen bytes readable, or a
-        // live cstring image for -2.
-        let bytes = unsafe {
-            match typlen {
-                -2 => {
-                    let mut n = 0usize;
-                    while *p.add(n) != 0 {
-                        n += 1;
-                    }
-                    core::slice::from_raw_parts(p, n + 1)
-                }
-                l => core::slice::from_raw_parts(p, l as usize),
-            }
+        // non-null by-ref result datum: typlen bytes readable, or a live
+        // cstring image for -2.
+        let bytes = match typlen {
+            -2 => steps::raw_bytes(p, steps::cstring_with_nul_len(p)),
+            l => steps::raw_bytes(p, l as usize),
         };
         datum::Datum::from_usize(mcx::slice_borrow_in(mcx, bytes)?.as_ptr() as usize)
     };

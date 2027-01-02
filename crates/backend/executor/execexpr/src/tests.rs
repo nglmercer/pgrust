@@ -1695,14 +1695,13 @@ fn param_exec_step_reads_estate_slot() {
         assert_eq!(r.value.as_i32(), 7);
 
         // ExecSetParamPlan's write side is the subplan lane; a pending
-        // initplan must be loud, not a stale read.
+        // initplan must return a typed error, not a stale read or panic.
         // SAFETY: as above; the interp must observe the pending-plan bit.
         unsafe { (*base.add(1)).exec_plan = true };
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut slots = EvalSlots::default();
-            let _ = exec_eval_expr(&mut state, &mut slots);
-        }));
-        assert!(panicked.is_err());
+        let mut slots = EvalSlots::default();
+        let err = exec_eval_expr(&mut state, &mut slots)
+            .expect_err("driver-less suspension must return a typed error");
+        assert_eq!(err.sqlstate, ::types_error::ERRCODE_INTERNAL_ERROR);
     });
 }
 
@@ -3776,11 +3775,80 @@ fn exec_type_set_col_names_skips_empty_and_dropped() {
             .lappend(mcx, Node::mk_string(mcx, "").unwrap())
             .unwrap();
         let before2 = desc.attrs[2].attname;
-        crate::interp::exec_type_set_col_names(&mut desc, &names);
+        crate::interp::exec_type_set_col_names(&mut desc, &names).unwrap();
         assert_eq!(desc.attrs[0].attname.name_str(), b"a");
         // Dropped column keeps its name; empty alias keeps the original.
         assert_ne!(desc.attrs[1].attname.name_str(), b"b");
         assert_eq!(desc.attrs[2].attname.name_str(), before2.name_str());
+    });
+}
+
+#[test]
+fn subplan_with_empty_par_params_compiles_without_exec_vals() {
+    use ::types_nodes::primnodes::{SubLinkType, SubPlan};
+    use core::ptr::NonNull;
+
+    // ExecInitSubPlanExpr with no parParam takes no EEOP_PARAM_SET step and
+    // must not require es_param_exec_vals (uncorrelated hashed/EXPR SubPlan
+    // in a check option qual; regression exposed by subplan-wco-hashed-recheck).
+    unsafe fn stub_init(
+        _estate: NonNull<()>,
+        _node: Node<'_>,
+        _agg: Option<crate::compile::AggBind>,
+        _merge: Option<crate::compile::MergeActionCell>,
+    ) -> ::types_error::PgResult<NonNull<()>> {
+        Ok(NonNull::<u8>::dangling().cast())
+    }
+
+    with_mcx(|mcx| {
+        let env = crate::compile::SubplanCompileEnv {
+            estate: NonNull::<u8>::dangling().cast(),
+            init: Some(stub_init),
+            agg: None,
+            rtable: None,
+            parent_subplan_tlist: None,
+            errpos: None,
+        };
+        let subplan = Node::mk(
+            mcx,
+            SubPlan {
+                subLinkType: SubLinkType::ANY_SUBLINK,
+                testexpr: None,
+                paramIds: ::types_nodes::list::IntList::nil(),
+                plan_id: 1,
+                plan_name: Some("SubPlan 1"),
+                firstColType: INT4OID,
+                firstColTypmod: -1,
+                firstColCollation: 0,
+                useHashTable: true,
+                unknownEqFalse: false,
+                parallel_safe: false,
+                setParam: ::types_nodes::list::IntList::nil(),
+                parParam: ::types_nodes::list::IntList::nil(),
+                args: NodeList::nil(),
+                startup_cost: 0.0,
+                per_call_cost: 0.0,
+            },
+        )
+        .unwrap();
+        let state =
+            crate::compile::exec_init_expr_subplans(mcx, Some(subplan), ParamBind::NONE, Some(env))
+                .expect("uncorrelated SubPlan with no parParam needs no exec_vals")
+                .expect("stub init yields a SubPlan state");
+        assert!(
+            state
+                .steps()
+                .iter()
+                .any(|s| matches!(s, Step::SubPlan { .. })),
+            "compiled state must contain the SubPlan step"
+        );
+        assert!(
+            !state
+                .steps()
+                .iter()
+                .any(|s| matches!(s, Step::ParamSet { .. })),
+            "no parParam means no ParamSet step"
+        );
     });
 }
 
@@ -5985,4 +6053,192 @@ mod agg_copy_expanded_trans_value {
             );
         }
     }
+}
+
+#[test]
+fn malformed_required_node_fields_return_typed_internal_errors() {
+    install_seams();
+    use ::types_nodes::primnodes::{
+        BoolTestType, BooleanTest, JsonIsPredicate, JsonValueExpr, NullTest, NullTestType,
+    };
+    with_mcx(|mcx| {
+        let malformed = [
+            Node::mk(
+                mcx,
+                NullTest {
+                    arg: None,
+                    nulltesttype: NullTestType::IS_NULL,
+                    argisrow: false,
+                    location: -1,
+                },
+            )
+            .unwrap(),
+            Node::mk(
+                mcx,
+                BooleanTest {
+                    arg: None,
+                    booltesttype: BoolTestType::IS_TRUE,
+                    location: -1,
+                },
+            )
+            .unwrap(),
+            Node::mk(
+                mcx,
+                JsonValueExpr {
+                    raw_expr: None,
+                    formatted_expr: None,
+                    format: None,
+                },
+            )
+            .unwrap(),
+            Node::mk(mcx, JsonIsPredicate::default()).unwrap(),
+        ];
+        for node in malformed {
+            let err = exec_init_expr(mcx, Some(node), ParamBind::NONE)
+                .err()
+                .expect("malformed node must return an error, not panic");
+            assert_eq!(err.sqlstate, ::types_error::ERRCODE_INTERNAL_ERROR);
+        }
+    });
+}
+
+#[test]
+fn non_string_colname_returns_typed_internal_error() {
+    install_seams();
+    with_mcx(|mcx| {
+        let rc = desc_int4(mcx, 2);
+        let mut desc = ::tupdesc::CreateTupleDescCopy(mcx, rc.as_ref()).unwrap();
+        let mut names = NodeList::nil();
+        names
+            .lappend(mcx, Node::mk_integer(mcx, 7).unwrap())
+            .unwrap();
+        let err = crate::interp::exec_type_set_col_names(&mut desc, &names)
+            .expect_err("non-string colname must return an error");
+        assert_eq!(err.sqlstate, ::types_error::ERRCODE_INTERNAL_ERROR);
+    });
+}
+
+#[test]
+fn agg_datum_copy_unsupported_typlen_returns_error() {
+    install_seams();
+    with_mcx(|mcx| {
+        // typlen 0 hits the unsupported by-ref branch before dereferencing p.
+        let err = unsafe { crate::interp::agg_datum_copy(mcx, Datum::from_i32(1), 0) }
+            .expect_err("unsupported by-ref typlen must return an error");
+        assert_eq!(err.sqlstate, ::types_error::ERRCODE_INTERNAL_ERROR);
+    });
+}
+
+#[test]
+fn agg_datum_free_is_fallible_and_rejects_bad_typlen() {
+    install_seams();
+    with_mcx(|mcx| {
+        // NULL is a no-op even with an otherwise unsupported typlen.
+        unsafe { crate::interp::agg_datum_free(mcx, Datum::null(), 0) }
+            .expect("freeing a NULL datum must succeed");
+
+        // Unsupported typlen is rejected before reading the datum pointer.
+        let err = unsafe { crate::interp::agg_datum_free(mcx, Datum::from_i32(1), 0) }
+            .expect_err("unsupported by-ref typlen must return an error");
+        assert_eq!(err.sqlstate, ::types_error::ERRCODE_INTERNAL_ERROR);
+
+        // cstring copy -> free round trip.
+        let src = b"w107-cstring\0";
+        let copied = unsafe {
+            crate::interp::agg_datum_copy(mcx, Datum::from_usize(src.as_ptr() as usize), -2)
+        }
+        .expect("cstring copy must succeed");
+        let bytes = crate::steps::raw_bytes(copied.as_usize() as *const u8, src.len());
+        assert_eq!(bytes, src);
+        unsafe { crate::interp::agg_datum_free(mcx, copied, -2) }
+            .expect("cstring free must succeed");
+    });
+}
+
+#[test]
+fn datum_copy_layout_overflow_returns_typed_error() {
+    let err = crate::interp::datum_copy_layout(usize::MAX)
+        .expect_err("unrepresentable layout must return an error");
+    assert_eq!(err.sqlstate, ::types_error::ERRCODE_INTERNAL_ERROR);
+}
+
+#[test]
+fn array_op_unarmed_result_mcx_returns_typed_error() {
+    let err = crate::arrayops::res_mcx(&None)
+        .err()
+        .expect("unarmed result mcx must return an error");
+    assert_eq!(err.sqlstate, ::types_error::ERRCODE_INTERNAL_ERROR);
+}
+
+#[test]
+fn audited_cell_and_slice_helpers_preserve_roundtrip_and_bounds() {
+    use crate::steps::{
+        cell_at, cell_read, cell_write, cells_slice, cells_slice_mut, raw_copy, raw_slice,
+        slice_ptr_at, state_mut, state_ref, OutRef,
+    };
+    use core::ptr::NonNull;
+
+    let mut cell = ::datum::NullableDatum::null();
+    let out = OutRef(NonNull::from(&mut cell));
+    out.write_pair(Datum::from_i32(17), false);
+    assert_eq!(out.read().value.as_i32(), 17);
+    assert!(!out.read().isnull);
+    out.write(::datum::NullableDatum::null());
+    assert!(out.read().isnull);
+
+    let mut values = [1u32, 2, 3];
+    let base = NonNull::from(&mut values[0]);
+    assert_eq!(cell_read(cell_at(base, 1)), 2);
+    cell_write(cell_at(base, 2), 9);
+    assert_eq!(values, [1, 2, 9]);
+    assert_eq!(cells_slice(NonNull::from(&values[0]), 3), &[1, 2, 9]);
+    cells_slice_mut(NonNull::from(&mut values[0]), 3)[0] = 7;
+    assert_eq!(values[0], 7);
+    // Empty views never dereference the pointer.
+    let empty: &[u32] = raw_slice(core::ptr::null(), 0);
+    assert!(empty.is_empty());
+    assert!(cells_slice(NonNull::<u32>::dangling(), 0).is_empty());
+
+    let bytes = [10u8, 20, 30];
+    assert_eq!(raw_slice(bytes.as_ptr(), bytes.len()), &bytes);
+    let view = crate::steps::raw_bytes(bytes.as_ptr(), bytes.len());
+    assert_eq!(view, &bytes);
+    assert!(core::ptr::eq(
+        slice_ptr_at(view, view.len()),
+        view.as_ptr().wrapping_add(view.len())
+    ));
+    let mut dst = [0u8; 3];
+    raw_copy(dst.as_mut_ptr(), &bytes);
+    assert_eq!(dst, bytes);
+
+    let mut state = 5u64;
+    let ptr = NonNull::from(&mut state);
+    assert_eq!(*state_ref(ptr), 5);
+    *state_mut(ptr) = 8;
+    assert_eq!(state, 8);
+}
+
+#[test]
+fn datum_plain_payload_handles_short_and_4b_images() {
+    use crate::steps::{
+        cstring_with_nul_len, datum_image_bytes, datum_is_4b_u, datum_plain_payload, datum_size_any,
+    };
+
+    // 1B short-header varlena: total 3 bytes => header byte (3 << 1) | 1.
+    let short = [((3u8 << 1) | 1), b'a', b'b'];
+    assert!(!datum_is_4b_u(short.as_ptr()));
+    assert_eq!(datum_plain_payload(short.as_ptr()), Some(&b"ab"[..]));
+
+    // Plain 4B varlena image (4-byte header + 3 payload bytes).
+    let word = ::types_tuple::varatt::set_varsize_4b_word(7);
+    let mut plain = [0u8; 7];
+    plain[..4].copy_from_slice(&word.to_ne_bytes());
+    plain[4..].copy_from_slice(b"xyz");
+    assert!(datum_is_4b_u(plain.as_ptr()));
+    assert_eq!(datum_size_any(plain.as_ptr()), 7);
+    assert_eq!(datum_image_bytes(plain.as_ptr()), &plain);
+    assert_eq!(datum_plain_payload(plain.as_ptr()), Some(&b"xyz"[..]));
+
+    assert_eq!(cstring_with_nul_len(b"abc\0".as_ptr()), 4);
+    assert_eq!(cstring_with_nul_len(b"\0".as_ptr()), 1);
 }

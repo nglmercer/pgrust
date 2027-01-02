@@ -13,6 +13,14 @@ catalog}.rs and prints the coverage report (counts per tier / family /
 status, the typed bodies private to their crate, the wrappers the
 translator could not read) on stderr; GRAVITY_TIERS_PENDING=1 lists every
 pending row with its reason, GRAVITY_TIERS_CONTEXT=1 every context row.
+Generated `.rs` files are formatted with the toolchain's `rustfmt` (pinned
+by rust-toolchain.toml) so regeneration is deterministic and `--check`
+compares like-for-like. Translated shim bodies carry only the `unsafe`
+blocks genuinely required by raw pointer/varlena operations; there is no
+blanket `unsafe { .. }` wrapper around the body. `catalog.rs` type-erases
+each shim entry point through the single audited `gravity_fn::Addr::from_fn`
+constructor (hand-written in `crates/gravity/fn/src/lib.rs`) rather than
+emitting per-entry `transmute`.
 
 How a shim is derived. The builtin's registry row (`b(oid, "name", nargs,
 fc_x)` in the crate's `*_BUILTINS` table) names its fmgr wrapper; the
@@ -72,6 +80,7 @@ image, a varlena image, a NUL-terminated cstring).
 import io
 import os
 import re
+import subprocess
 import sys
 from collections import Counter, defaultdict
 
@@ -81,23 +90,182 @@ CHECK = '--check' in sys.argv
 CHECK_STALE = []
 
 
+ALLOC_PATTERNS = ['Vec::new(', 'vec![', 'Box::new(', 'String::from(', '.to_string()', 'format!(']
+
+
+def _code_only(text):
+    """The source with comments and string / char literal contents blanked, newlines kept (the
+    same lexical rule as gravity_lint::code_only, so generated tags follow the allocation lint)."""
+    out = list(text)
+    n = len(text)
+
+    def wipe(a, z):
+        for k in range(a, min(z, n)):
+            if out[k] != '\n':
+                out[k] = ' '
+
+    def ident(c):
+        return c.isalnum() or c == '_'
+
+    def raw_start(i):
+        if text.startswith('br', i):
+            k = 2
+        elif text[i] == 'r':
+            k = 1
+        else:
+            return None
+        hashes = 0
+        while i + k + hashes < n and text[i + k + hashes] == '#':
+            hashes += 1
+        if i + k + hashes < n and text[i + k + hashes] == '"':
+            return (k + hashes + 1, hashes)
+        return None
+
+    i = 0
+    while i < n:
+        c = text[i]
+        if c == '/' and i + 1 < n and text[i + 1] == '/':
+            z = text.find('\n', i)
+            z = n if z < 0 else z
+            wipe(i, z)
+            i = z
+        elif c == '/' and i + 1 < n and text[i + 1] == '*':
+            depth, j = 1, i + 2
+            while j < n and depth > 0:
+                if text.startswith('/*', j):
+                    depth += 1
+                    j += 2
+                elif text.startswith('*/', j):
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            wipe(i, j)
+            i = j
+        elif c in 'rb' and (i == 0 or not ident(text[i - 1])) and raw_start(i) is not None:
+            open_len, hashes = raw_start(i)
+            close = '"' + '#' * hashes
+            body = i + open_len
+            z = text.find(close, body)
+            z = n if z < 0 else z + len(close)
+            wipe(body, max(body, z - len(close)))
+            i = z
+        elif c == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == '\\' else 1
+            wipe(i + 1, min(j, n))
+            i = j + 1
+        elif c == "'":
+            if i + 3 < n and text[i + 1] == '\\':
+                z = text.find("'", i + 3)
+                z = n if z < 0 else z
+                wipe(i + 1, z)
+                i = z + 1
+            elif i + 2 < n and text[i + 2] == "'":
+                wipe(i + 1, i + 2)
+                i += 3
+            else:
+                i += 1
+        else:
+            i += 1
+    return ''.join(out)
+
+
+def _alloc_pattern(code_line):
+    ident = lambda c: c.isalnum() or c == '_'
+    for p in ALLOC_PATTERNS:
+        anchored = ident(p[0])
+        start = 0
+        while True:
+            at = code_line.find(p, start)
+            if at < 0:
+                break
+            if not anchored or at == 0 or not ident(code_line[at - 1]):
+                return p
+            start = at + 1
+    return None
+
+
+def tag_alloc_lines(text):
+    """Tag each line that allocates after rustfmt has laid the expression out: a moved trailing
+    comment on the closing delimiter is no tag for the allocation line (gravity_lint::alloc_sites
+    reads the allocation line itself). Error construction is Cold; the retained EXTRA__ cell is
+    Node; other generated-body allocations are Exec."""
+    lines = text.split('\n')
+    code = _code_only(text).split('\n')
+    cold_marks = ('PgError', 'types_error::ERROR', 'error_raw_message', 'with_sqlstate')
+    for i, line in enumerate(lines):
+        if '// alloc:' in line or _alloc_pattern(code[i]) is None:
+            continue
+        c = code[i]
+        if 'EXTRA__' in c:
+            life = 'Node'
+        elif any(m in c for m in cold_marks):
+            life = 'Cold'
+        elif 'Box::new(' in c and i + 1 < len(code) and any(
+            m in code[i + 1] for m in ('PgError', 'types_error::ERROR')
+        ):
+            life = 'Cold'
+        elif not any(
+            x.rstrip().endswith((';', '}')) for x in code[max(0, i - 2):i]
+        ) and any(
+            any(m in x for m in ('PgError', 'types_error::ERROR'))
+            for x in code[max(0, i - 2):i]
+        ):
+            life = 'Cold'
+        else:
+            life = 'Exec'
+        lines[i] = line + '  // alloc: ' + life
+    return '\n'.join(lines)
+
+
+def format_rust(text, path):
+    """The generated `.rs` files are rustfmt-formatted in the tree; format each generated file
+    through the toolchain's pinned `rustfmt` so `--check` compares like-for-like and regeneration is
+    deterministic. Allocation tags are placed after formatting, on the lines that allocate."""
+    if not path.endswith('.rs'):
+        return text
+    def rustfmt(src):
+        proc = subprocess.run(
+            ['rustfmt', '--edition', '2021', '--emit', 'stdout'],
+            input=src, text=True, capture_output=True,
+        )
+        if proc.returncode != 0:
+            sys.stderr.write(f'rustfmt failed for {path}:\n{proc.stderr}')
+            raise SystemExit(1)
+        return proc.stdout
+
+    formatted = rustfmt(text)
+    tagged = tag_alloc_lines(formatted)
+    if tagged == formatted:
+        return formatted
+    # Format once more so the tags land where rustfmt keeps them (the closing delimiter line
+    # or the next line); gravity_lint::alloc_sites accepts a tag anywhere in the expression.
+    return rustfmt(tagged)
+
 class _Out(io.StringIO):
     def __init__(self, path):
         super().__init__()
         self.path = path
 
     def __exit__(self, *a):
-        try:
-            on_disk = open(self.path).read()
-        except FileNotFoundError:
-            on_disk = None
-        if self.getvalue() != on_disk:
-            CHECK_STALE.append(os.path.relpath(self.path, ROOT))
+        generated = format_rust(self.getvalue(), self.path)
+        if CHECK:
+            try:
+                on_disk = open(self.path).read()
+            except FileNotFoundError:
+                on_disk = None
+            if generated != on_disk:
+                CHECK_STALE.append(os.path.relpath(self.path, ROOT))
+        else:
+            with open(self.path, 'w') as f:
+                f.write(generated)
         return super().__exit__(*a)
 
 
 def out_file(path):
-    return _Out(path) if CHECK else open(path, 'w')
+    return _Out(path)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REF = os.path.join(ROOT, 'crates/postgres-18.6-reference/src/include/catalog')
@@ -144,7 +312,8 @@ def parse_dat(path):
 TYPES = {t['typname']: t for t in parse_dat(os.path.join(REF, 'pg_type.dat')) if 'typname' in t}
 PROCS = {int(p['oid']): p for p in parse_dat(os.path.join(REF, 'pg_proc.dat')) if 'oid' in p and 'proname' in p}
 CANONICAL = [(int(o), n, int(a), s == 'true', r == 'true') for o, n, a, s, r in re.findall(
-    r'\(\s*(\d+),\s*"([^"]+)",\s*(\d+),\s*(true|false),\s*(true|false)\)', open(CANON).read())]
+    r'\(\s*(\d+),\s*"([^"]+)",\s*(\d+),\s*(true|false),\s*(true|false),?\s*\),?',
+    open(CANON).read())]
 
 BYVAL = {
     'bool': 'bool', 'char': 'i8', 'int2': 'i16', 'int4': 'i32', 'int8': 'i64', 'oid': 'u32', 'xid': 'u32', 'cid': 'u32',
@@ -444,6 +613,243 @@ def group_end(toks, i):
                 return j + 1
         j += 1
     return len(toks)
+
+
+# Operations that are unsafe in Rust and that translated bodies can inherit from the wrapper's
+# typed body (raw pointer reads/writes/offset arithmetic, varlena header probes, raw-slice
+# constructors, unchecked casts). Used only to decide whether a source `unsafe { .. }` block
+# still needs an `unsafe` after translation: blocks whose operations the translator rewrote to
+# safe `View`/typed calls (for example `arg_varlena_packed` on a view argument) are dropped.
+UNSAFE_CALLS = {
+    'add', 'sub', 'offset', 'read_unaligned', 'write_unaligned', 'read', 'write',
+    'copy_nonoverlapping', 'transmute', 'from_raw_parts', 'from_ptr', 'varsize_any',
+    'varatt_is_4b_u', 'varatt_is_1b', 'varatt_is_1b_e', 'varsize_1b', 'varsize_4b',
+    'expanded_array',
+}
+
+
+def needs_unsafe(text):
+    """Whether translated text still contains a raw/unsafe operation outside an explicit
+    `unsafe { .. }` block."""
+    try:
+        toks = tokenize(text)
+    except Exception:
+        return True
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        if t == 'unsafe' and i + 1 < len(toks) and toks[i + 1] == '{':
+            i = group_end(toks, i + 1)
+            continue
+        if t == '&' and i + 1 < len(toks) and toks[i + 1] == '*':
+            return True
+        if t == '&' and i + 2 < len(toks) and toks[i + 1] == 'mut' and toks[i + 2] == '*':
+            return True
+        if t == '*' and not (i + 1 < len(toks) and toks[i + 1] in ('const', 'mut')):
+            prev = toks[i - 1] if i else ''
+            if prev in ('', '(', '[', '{', ';', '=', ',', ':', '=>', 'return', 'if', 'while',
+                        '&&', '||', '+', '-', '!', 'mut'):
+                return True
+        if t in UNSAFE_CALLS and i + 1 < len(toks) and toks[i + 1] in ('(', '::'):
+            return True
+        i += 1
+    return False
+
+
+def wrap_unsafe_if_needed(text):
+    if needs_unsafe(text):
+        if text.startswith('{ ') and text.endswith(' }'):
+            return '(unsafe ' + text + ')'
+        return '(unsafe { ' + text + ' })'
+    return text
+
+
+# ---------------------------------------------------------------- safe-idiom rewrites
+#
+# After token translation, a handful of raw idioms inherited from the fmgr wrappers
+# have exact safe twins over the shim's `View` arguments / slices (the helpers live in
+# crates/gravity/fn/src/lib.rs and src/shims/raw.rs). Rewrite only those shapes; any
+# other raw operation keeps its local `unsafe` block.
+
+def _arg_index_at(text, pos, var='p'):
+    """The `aN__` view index bound to local `var` by the nearest preceding `let`."""
+    last = None
+    for m in re.finditer(r'let\s+' + var + r'\s*=\s*([^;]+);', text[:pos]):
+        last = m.group(1).strip()
+    if last is None:
+        return None
+    m = re.fullmatch(r'\(*\s*a(\d+)__\.ptr\s*\)*', last)
+    return int(m.group(1)) if m else None
+
+
+def _is_image_arg(classes, i):
+    return i is not None and 0 <= i < len(classes) and classes[i] == 'img'
+
+
+def _nearest_total_is_varsize(text, pos):
+    last = None
+    for m in re.finditer(r'let\s+total\s*=\s*([^;]+);', text[:pos]):
+        last = m.group(1)
+    return last is not None and 'varsize_any(p)' in last
+
+
+def rewrite_safe(text, classes):
+    """Replace the exact raw varlena/interval/vector idioms with their safe helpers."""
+    p_i64 = r'[()\s]*p\s+as\s+\*const\s+i64[()\s]*\.read_unaligned\(\)'
+    def p_i32(off):
+        return (r'[()\s]*p\.add\(' + str(off) +
+                r'\)\s+as\s+\*const\s+i32[()\s]*\.read_unaligned\(\)')
+    interval_lit = (r'adt_datetime::Interval\s*\{\s*time:\s*' + p_i64 +
+                    r'\s*,\s*day:\s*' + p_i32(8) +
+                    r'\s*,\s*month:\s*' + p_i32(12) + r'\s*\}')
+    timetz_lit = (r'adt_date::TimeTzADT\s*\{\s*time:\s*' + p_i64 +
+                  r'\s*,\s*zone:\s*' + p_i32(8) + r'\s*\}')
+    for lit, method in ((interval_lit, 'interval'), (timetz_lit, 'timetz')):
+        # `(unsafe { let p = aN__.ptr; Struct { ... } })`
+        pat_a = (r'\(\s*unsafe\s*\{\s*let\s+p\s*=\s*(a\d+__)\.ptr\s*;\s*' + lit +
+                 r'\s*\}\s*\)')
+        text = re.sub(pat_a, lambda m: f'{m.group(1)}.{method}()', text)
+        # `let p = aN__.ptr; ... (unsafe { Struct { ... } })`
+        pat_b = r'\(\s*unsafe\s*\{\s*' + lit + r'\s*\}\s*\)'
+        def sub_b(m):
+            i = _arg_index_at(text, m.start())
+            if not _is_image_arg(classes, i):
+                # `interval`/`timetz` are payload/fixed views, not image views
+                if i is None or i >= len(classes):
+                    return m.group(0)
+                return f'a{i}__.{method}()'
+            return f'a{i}__.{method}()'
+        text = re.sub(pat_b, sub_b, text)
+
+    # `PackedVarlena::from_ptr` on an image View (translator normally emits the safe
+    # `packed_image(aN__.bytes())`; catch any wrapper-explicit form too).
+    text = re.sub(
+        r'\(\s*unsafe\s*\{\s*::fmgr::PackedVarlena::from_ptr\(\s*(a\d+)__\.ptr\s*\)\s*\}\s*\)',
+        lambda m: f'crate::shims::raw::packed_image({m.group(1)}__.bytes())', text)
+    text = re.sub(
+        r'\(\s*unsafe\s*\{\s*::fmgr::PackedVarlena::from_ptr\(\s*crate::scratch_image\(([^()]*)\)\.as_ptr\(\)\s*\)\s*\}\s*\)',
+        lambda m: f'crate::shims::raw::packed_image(crate::scratch_image({m.group(1)}))', text)
+
+    # `core::slice::from_raw_parts(p, varsize_any(p))` on an image View.
+    for call in (
+        r'core::slice::from_raw_parts\(\s*p\s*,\s*types_tuple::varatt::varsize_any\(\s*p\s*\)\s*\)',
+        r'core::slice::from_raw_parts\(\s*p\s*,\s*arrayfuncs::foundation::varsize_any\(\s*p\s*\)\s*\)',
+    ):
+        def sub_wrapped(m):
+            i = _arg_index_at(text, m.start())
+            return f'a{i}__.bytes()' if _is_image_arg(classes, i) else m.group(0)
+        text = re.sub(r'\(\s*unsafe\s*\{\s*' + call + r'\s*\}\s*\)', sub_wrapped, text)
+        text = re.sub(call, sub_wrapped, text)
+
+    # `let total = varsize_any(p)` + `from_raw_parts(p, total)` on an image View.
+    def sub_total_wrapped(m):
+        i = _arg_index_at(text, m.start())
+        if not (_is_image_arg(classes, i) and _nearest_total_is_varsize(text, m.start())):
+            return m.group(0)
+        return f'a{i}__.bytes()'
+    call_total = r'core::slice::from_raw_parts\(\s*p\s*,\s*total\s*\)'
+    text = re.sub(r'\(\s*unsafe\s*\{\s*' + call_total + r'\s*\}\s*\)', sub_total_wrapped, text)
+    text = re.sub(call_total, sub_total_wrapped, text)
+    def sub_varsize_total(m):
+        i = _arg_index_at(text, m.start())
+        if not _is_image_arg(classes, i):
+            return m.group(0)
+        return f'a{i}__.bytes().len()'
+    text = re.sub(
+        r'\(\s*unsafe\s*\{\s*types_tuple::varatt::varsize_any\(\s*p\s*\)\s*\}\s*\)',
+        sub_varsize_total, text)
+
+    # Header-form probes on an image slice / image View.
+    text = re.sub(
+        r'\(\s*unsafe\s*\{\s*types_tuple::varatt::varatt_is_4b_u\(\s*raw\.as_ptr\(\)\s*\)\s*\}\s*\)',
+        'crate::shims::raw::image_is_plain(raw)', text)
+    def sub_is_plain(m):
+        i = _arg_index_at(text, m.start())
+        return f'!a{i}__.varlena_is_plain()' if _is_image_arg(classes, i) else m.group(0)
+    text = re.sub(
+        r'\(\s*unsafe\s*\{\s*\(\(\s*\*\s*p\s*&\s*0x03\s*\)\s*!=\s*0\s*\)\s*\}\s*\)',
+        sub_is_plain, text)
+    def sub_is_short(m):
+        i = _arg_index_at(text, m.start())
+        return f'a{i}__.varlena_is_short()' if _is_image_arg(classes, i) else m.group(0)
+    text = re.sub(
+        r'\(\s*unsafe\s*\{\s*types_tuple::varatt::varatt_is_1b\(\s*p\s*\)\s*\}\s*\)',
+        sub_is_short, text)
+
+    # oidvector image -> checked header + values via one audited helper.
+    oid_pat = (r'let\s+p\s*=\s*\(\(\s*(a\d+)__\.ptr\s+as\s+usize\s*\)\s+as\s+\*const\s+'
+               r'types_array::oidvector\s*\)\s*;\s*let\s+v\s*=\s*\(unsafe\s*\{\s*&\s*\*\s*p\s*\}\)\s*;\s*'
+               r'nbt_compare::check_valid_oidvector\(v\)\?;\s*.*?Ok\(\(v,\s*values\)\)')
+    text = re.sub(oid_pat, lambda m: f'crate::shims::raw::oidvector_parts({m.group(1)}__)', text, flags=re.S)
+
+    # --- W95 safe boundaries for the remaining raw shim idioms -----------------
+    # `arg_array_dims`' external expanded-array branch: the view's tag/pointer
+    # extent is checked before the helper borrows the live expanded header.
+    exp_pat = (r'if\s+let\s+Some\(eah\)\s*=\s*\(unsafe\s*\{\s*'
+               r'arrayfuncs::expanded::expanded_array\(\s*::datum::Datum::from_usize\(\s*(a\d+)__\.ptr\s+as\s+usize\s*\)\s*\)\s*\}\s*\)\s*\{\s*'
+               r'let\s+eah\s*=\s*\(unsafe\s*\{\s*&\s*\*\s*eah\s*\}\);\s*'
+               r'return\s+Ok\(\(\s*eah\.ndims,\s*eah\.dims,\s*eah\.lbound\s*\)\);\s*\}')
+    text = re.sub(
+        exp_pat,
+        lambda m: f'if let Some(eah) = crate::shims::raw::expanded_array_image({m.group(1)}__) {{ return Ok((eah.ndims, eah.dims, eah.lbound)); }}',
+        text, flags=re.S)
+
+    # `hashoidvector` / `hashoidvectorextended`: the validated dim1*sizeof(Oid)
+    # values bytes, via the same checked oidvector parser as `oidvector_parts`.
+    hash_pat = (r'\(\s*\|\|\s*->\s*types_error::PgResult<\s*&\s*\[u8\]\s*>\s*\{\s*'
+                r'let\s+p\s*=\s*\(\(\s*(a\d+)__\.ptr\s+as\s+usize\s*\)\s+as\s+\*const\s+'
+                r'types_array::oidvector\s*\);\s*'
+                r'let\s+v\s*=\s*\(unsafe\s*\{.*?\}\);\s*'
+                r'nbt_compare::check_valid_oidvector\(v\)\?;\s*'
+                r'\{.*?\}\?;\s*'
+                r'Ok\(\(unsafe\s*\{.*?\}\)\)\s*\}\)\(\)')
+    text = re.sub(
+        hash_pat,
+        lambda m: f'(|| -> types_error::PgResult<&[u8]> {{ crate::shims::raw::oidvector_value_bytes({m.group(1)}__) }})()',
+        text, flags=re.S)
+
+    # `int2vectorout`: parse/validate/check-alloc/bound the vector image in one
+    # safe helper before the existing int2vectorout call.
+    int2_pat = (r'let\s+p\s*=\s*\(\(\s*a0__\.ptr\s+as\s+usize\s*\)\s+as\s+\*const\s+u8\s*\);'
+                r'.*?(?=let\s+mut\s+out\s*=\s*match\s+adt_int::int2vectorout)')
+    text = re.sub(
+        int2_pat,
+        'let (hdr, values) = match crate::shims::raw::int2vector_parts(a0__) { Ok(v__) => v__, Err(err__) => return fail(e__, err__.into()) }; ',
+        text, flags=re.S)
+
+    # `int8_avg` / `int2int4_sum`: the transarray copy/detoast/validate/read
+    # chain in one bounded slice helper.
+    trans_pat = r'let\s+\(count,\s*sum\)\s*=\s*match\s*\{.*?if\s*\(count\s*==\s*0\)'
+    text = re.sub(
+        trans_pat,
+        'let (count, sum) = match crate::shims::raw::int8_transdata(mcx__, a0__) { Ok(v__) => v__, Err(err__) => return fail(e__, err__.into()) }; if (count == 0)',
+        text, flags=re.S)
+
+    # Deconstructed array-element datums (text/tsvector/jsonpath element
+    # pointers): the same bounded `packed_image` contract as a view image.
+    pv_pat = (r'\(\s*unsafe\s*\{\s*(?:::)?fmgr::PackedVarlena::from_ptr\(\s*\(?\s*'
+              r'([A-Za-z_][A-Za-z0-9_]*)\.as_usize\(\)\s+as\s+\*const\s+u8\s*\)?\s*\)\s*\}\s*\)')
+    text = re.sub(
+        pv_pat,
+        lambda m: f'crate::shims::raw::datum_packed({m.group(1)}.as_usize() as i64)',
+        text)
+
+    # `gtsvectorout`: detoasted 4B-header image from the view's bounded slice.
+    det_pat = (r'let\s+img\s*=\s*match\s*\{\s*let\s+out__:\s*types_error::PgResult<\s*&\s*\'_\s*\[u8\]\s*>\s*=\s*\{\s*'
+               r'let\s+p\s*=\s*\(\(\s*a0__\.ptr\s+as\s+usize\s*\)\s+as\s+\*const\s+u8\s*\);.*?'
+               r'(?=let\s+key\s*=\s*adt_tsgistidx::GtsRef)')
+    text = re.sub(
+        det_pat,
+        'let img = match crate::shims::raw::detoasted_image(mcx__, a0__) { Ok(v__) => v__, Err(err__) => return fail(e__, err__.into()) }; ',
+        text, flags=re.S)
+
+    # `jsonpath_out` / `jsonpath_send`: full 4B image of the opened VarPayload.
+    jp_pat = (r'\{\s*let\s+jp_1__\s*=\s*&\s*jp;\s*'
+              r'let\s+out__:\s*&\s*\'_\s*\[u8\]\s*=\s*\{\s*'
+              r'let\s+payload\s*=\s*jp_1__\.as_bytes\(\);\s*'
+              r'\(unsafe\s*\{\s*core::slice::from_raw_parts\(\s*payload\.as_ptr\(\)\.sub\(4\),\s*\(payload\.len\(\)\s*\+\s*4\)\s*\)\s*\}\)\s*\};\s*out__\s*\}')
+    text = re.sub(jp_pat, 'crate::shims::raw::jsonpath_image(mcx__, &jp)', text)
+    return text
 
 
 def split_toks(toks, sep):
@@ -1252,10 +1658,12 @@ class Translator:
         self.closure += 1
         try:
             text = self.expr(body)[0]
+            # closure parameters shadow `use` aliases (e.g. `use .. as b`) while resolving their
+            # own parameter types (a pattern such as `|&b|` names `b`, not the imported alias)
+            ps = ', '.join(self.resolve_types(p) for p in params)
         finally:
             self.closure -= 1
             self.env = saved
-        ps = ', '.join(self.resolve_types(p) for p in params)
         return f'{"move " if toks[0] == "move" else ""}|{ps}|{ret} {text}'
 
     def pattern_names(self, toks):
@@ -1274,11 +1682,13 @@ class Translator:
         if t == 'unsafe' and toks[1] == '{':
             ge = group_end(toks, 1)
             if ge < len(toks) and toks[ge] in ('&', '|', '^', '&&', '||', '==', '!=', '<', '>', '<=', '>=', '+', '-', '*', '/', '%', '<<', '>>') and ';' not in toks[2:ge - 1] and not self.has_let(toks[2:ge - 1]):
-                return self.expr(['('] + toks[2:ge - 1] + [')'] + toks[ge:])
+                out = self.expr(['('] + toks[2:ge - 1] + [')'] + toks[ge:])
+                return wrap_unsafe_if_needed(out[0]), out[1]
             inner = self.expr(toks[2:ge - 1]) if ';' not in toks[2:ge - 1] and not self.has_let(toks[2:ge - 1]) else ('{ ' + self.block_value(toks[2:ge - 1]) + ' }', 'val')
             if ge == len(toks):
-                return inner
-            return self.postfix_on(inner[0], inner[1], toks[ge:])
+                return wrap_unsafe_if_needed(inner[0]), inner[1]
+            out = self.postfix_on(inner[0], inner[1], toks[ge:])
+            return wrap_unsafe_if_needed(out[0]), out[1]
         if t == '{':
             return '{ ' + self.block_value(toks[1:-1]) + ' }', 'val'
         if t == 'if':
@@ -1909,7 +2319,7 @@ class Translator:
 
     def extra_ptr(self):
         self.uses_extra = True
-        return 'EXTRA__.with(|c__| c__.get())'
+        return 'slot__'
 
     def strip_newtype(self, toks):
         if len(toks) >= 3 and toks[0] in self.f['newtypes'] and toks[1] == '(' and group_end(toks, 1) == len(toks):
@@ -1931,7 +2341,7 @@ class Translator:
         if isinstance(k, tuple) and k[0] == 'packed':
             i = k[1]
             self.uses_mcx = True
-            return f'(unsafe {{ ::fmgr::PackedVarlena::from_ptr(crate::scratch_image(mcx__, a{i}__.bytes()).as_ptr()) }})', 'val'
+            return f'crate::shims::raw::packed_image(crate::scratch_image(mcx__, a{i}__.bytes()))', 'val'
         return v, k
 
     def params_of(self, sig):
@@ -2138,8 +2548,10 @@ class Translator:
                 c = self.cls(i)
                 if c in ('view', 'byref'):
                     return f'a{i}__', ('packed', i)
-                if c in ('img', 'datum'):
-                    return f'(unsafe {{ ::fmgr::PackedVarlena::from_ptr({self.arg_ptr(i)}) }})', 'noq'
+                if c == 'img':
+                    return f'crate::shims::raw::packed_image(a{i}__.bytes())', 'noq'
+                if c == 'datum':
+                    return f'crate::shims::raw::datum_packed(a{i}__)', 'noq'
                 raise Fail(f'arg_varlena_packed on {self.sqlargs[i]}')
             if mname == 'arg_varlena_raw':
                 i = self.arg_index(args)
@@ -2204,7 +2616,7 @@ class Translator:
             if mname in FLINFO_PASS:
                 return base, 'flinfo'
             if mname == 'has_fn_extra':
-                return f'(*{self.extra_ptr()}).is_some()', 'val'
+                return f'{self.extra_ptr()}.is_some()', 'val'
             if mname == 'set_fn_extra':
                 if len(args) != 1:
                     raise Fail('set_fn_extra arity')
@@ -2213,14 +2625,14 @@ class Translator:
                     self.extra_type(a0[0])
                     a0 = a0[2:-1]
                 v = self.expr(a0)[0]
-                return f'{{ *{self.extra_ptr()} = Some({v}); }}', 'val'
+                return f'{{ let _ = {self.extra_ptr()}.replace({v}); }}', 'val'
             if mname in ('fn_extra_mut', 'fn_extra_ref'):
                 tn = m.split('::<', 1)[1].rstrip('>').strip() if '::<' in m else None
                 if tn is None:
                     raise Fail(mname + ' without a type')
                 self.extra_type(tn)
                 acc = 'as_mut' if mname == 'fn_extra_mut' else 'as_ref'
-                return f'(*{self.extra_ptr()}).{acc}()', ('extraopt', tn)
+                return f'{self.extra_ptr()}.{acc}()', ('extraopt', tn)
             raise Ctx('FmgrInfo state across calls (flinfo.' + mname + ')')
         if isinstance(kind, tuple) and kind[0] == 'extraopt':
             if mname in ('unwrap', 'expect'):
@@ -2562,7 +2974,8 @@ class Translator:
                 if nm != '_':
                     self.env[nm] = (f'a{i}__', ('nd', i))
             return ''
-        r = rhs[2:group_end(rhs, 1) - 1] if rhs[0] == 'unsafe' and group_end(rhs, 1) == len(rhs) else rhs
+        was_unsafe = rhs[0] == 'unsafe' and group_end(rhs, 1) == len(rhs)
+        r = rhs[2:-1] if was_unsafe else rhs
         for _ in range(4):
             if r and r[0] == 'if':
                 folded = self.fold_if(r)
@@ -2596,6 +3009,8 @@ class Translator:
                 for nm_, p_ in zip(names, parts):
                     pv, pk = self.expr(p_)
                     nm_ = nm_[0]
+                    if was_unsafe and pk in ('val', 'noq'):
+                        pv = wrap_unsafe_if_needed(pv)
                     if pk in ('val', 'noq'):
                         o = nm_ + '_v__' if nm_.endswith('__') or nm_ in ('e', 'r', 'coll', 'mcx', 'args') else nm_
                         out.append(f'let {mut}{o} = {pv};')
@@ -2630,6 +3045,8 @@ class Translator:
         if k in ('val', 'noq'):
             out = nm + '_v__' if nm.endswith('__') or nm in ('e', 'r', 'coll', 'mcx', 'args') else nm
             self.env[nm] = (out, 'val')
+            if was_unsafe:
+                v = wrap_unsafe_if_needed(v)
             return f'let {mut}{out}{ty} = {v}{els};'
         self.env[nm] = (v, k)
         return ''
@@ -2644,7 +3061,7 @@ class Translator:
             raise Fail('empty result')
         t = toks[0]
         if t == 'unsafe' and toks[1] == '{' and group_end(toks, 1) == len(toks):
-            return self.ret_text(toks[2:-1])
+            return wrap_unsafe_if_needed(self.ret_text(toks[2:-1]))
         if t == '{' and group_end(toks, 0) == len(toks):
             return self.block_ret(toks[1:-1])
         if t == 'if':
@@ -2744,7 +3161,7 @@ class Translator:
         if not inner:
             raise Fail('Ok(())')
         if inner[0] == 'unsafe' and inner[1] == '{' and group_end(inner, 1) == len(inner):
-            return self.ret_ok(inner[2:-1])
+            return wrap_unsafe_if_needed(self.ret_ok(inner[2:-1]))
         if inner[0] == '{' and group_end(inner, 0) == len(inner):
             return self.block_ret(inner[1:-1], ok=True)
         if inner[0] == 'if':
@@ -3197,6 +3614,7 @@ def translate(oid, prosrc, sqlargs, rettype):
     except RecursionError:
         return None, 'parse: recursion', None
     out['crate'] = f['crate']
+    out['text'] = rewrite_safe(out['text'], tr.classes)
     if os.environ.get('GRAVITY_TIERS_DEBUG') == str(oid):
         sys.stderr.write('shim: ' + ' '.join(out['prelude']) + ' ' + out['text'] + '\n')
         sys.exit(1)
@@ -3395,7 +3813,9 @@ def emit_family(fam, path):
             b = bodies[key]
             if b['fam'] != fam:
                 continue
-            lines = list(b['prelude']) + ['unsafe { ' + b['text'] + ' }']
+            lines = list(b['prelude']) + [b['text']]
+            # `b['text']` already carries only the `unsafe { .. }` blocks the translated body
+            # genuinely needs (raw pointer ops, unsafe `from_ptr` constructors, the fn_extra cell).
             tagged = []
             for l in lines:
                 if any(pt in l for pt in ALLOC_PATTERNS):
@@ -3412,15 +3832,15 @@ def emit_family(fam, path):
                 body_txt = '    with_scratch(|mcx__| {\n' + '\n'.join('    ' + l for l in body_txt.split('\n')) + '\n    })'
             if b.get('extra'):
                 out.write(f'pub use {key}_m__::{key};\nmod {key}_m__ {{\nuse super::*;\n')
-                out.write('thread_local! {\n    // alloc: Node\n    static EXTRA__: core::cell::UnsafeCell<Option<%s>> = core::cell::UnsafeCell::new(None);\n}\n' % b['extra'])
-                out.write(f'pub extern "C-unwind" fn {key}({", ".join(shim_params(b))}) -> Ret {{\n{body_txt}\n}}\n}}\n\n')
+                out.write('thread_local! {\n    // alloc: Node\n    static EXTRA__: crate::ShimExtra<%s> = crate::ShimExtra::new();\n}\n' % b['extra'])
+                wrapped = '    EXTRA__.with(|extra__| extra__.with_slot(|slot__| {\n' + '\n'.join('    ' + l for l in body_txt.split('\n')) + '\n    }))'
+                out.write(f'pub extern "C-unwind" fn {key}({", ".join(shim_params(b))}) -> Ret {{\n{wrapped}\n}}\n}}\n\n')
             else:
                 out.write(f'pub extern "C-unwind" fn {key}({", ".join(shim_params(b))}) -> Ret {{\n{body_txt}\n}}\n\n')
             n += 1
     return n
 
 
-ALLOC_PATTERNS = ['Vec::new(', 'vec![', 'Box::new(', 'String::from(', '.to_string()', 'format!(']
 EXEC_ALLOC = set()
 FAMILY_FILES = ['byval', 'byref_val', 'byref_ref', 'view_val', 'val_view']
 fam_n = {f: emit_family(f, os.path.join(FN, 'src', 'shims', f + '.rs')) for f in FAMILY_FILES}
@@ -3436,7 +3856,7 @@ for oid, name, cls, tier, fam, status, reason, ported in rows:
 entries.sort()
 with out_file(os.path.join(FN, 'src', 'shims', 'catalog.rs')) as out:
     out.write('//! GENERATED by scripts/gen-gravity-function-tiers.py: every shim by OID (ascending). Do not hand-edit.\n')
-    out.write('#![allow(clippy::all, unused_variables)]\nuse crate::shims::*;\nuse crate::{Addr, ArgKind, ErrSlot, Family, RawFn, Region, Ret, Shim, View};\n\n')
+    out.write('#![allow(clippy::all, unused_variables)]\nuse crate::shims::*;\nuse crate::{Addr, ArgKind, ErrSlot, Family, Region, Ret, Shim, View};\n\n')
     out.write('pub static SHIMS: [Shim; %d] = [\n' % len(entries))
     KIND = {'byval': 'V', 'datum': 'D', 'view': 'P', 'byref': 'P', 'fixed': 'I', 'img': 'I'}
     for o, name, fam, module, key, acls, coll, tyargs in entries:
@@ -3449,7 +3869,7 @@ with out_file(os.path.join(FN, 'src', 'shims', 'catalog.rs')) as out:
         kinds = ', '.join('ArgKind::' + KIND[c] for c in acls)
         out.write(f'    Shim {{ oid: {o}, name: "{name}", family: Family::{FAM[fam]}, nargs: {len(acls)}, coll: {str(coll).lower()}, '
                   f'region: {str(region).lower()}, args: &[{kinds}], tyargs: &[{", ".join(str(t) for t in tyargs)}], '
-                  f'addr: Addr(unsafe {{ core::mem::transmute::<{fty}, RawFn>({module}::{key}) }}), '
+                  f'addr: Addr::from_fn({module}::{key} as {fty} as *const ()), '
                   f'call: |e, r, coll, ty, a| {module}::{key}({", ".join(call_args)}) }},\n')
     out.write('];\n')
 

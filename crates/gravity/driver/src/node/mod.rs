@@ -2,9 +2,7 @@ use std::mem::size_of;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
-use gravity_abi::ctx::{
-    hdr, site_ptr, Out, Partials, FLAG_PENDING_SHIFT, LANE_SIZE, PARTIALS_SIZE,
-};
+use gravity_abi::ctx::{hdr, Out, Partials, FLAG_PENDING_SHIFT, LANE_SIZE, PARTIALS_SIZE};
 use gravity_abi::program::ProgramBlock;
 use gravity_abi::site::site;
 use gravity_abi::{Ctx, Datum, Identity, Lane, MorselRange, ScanPos, IDENTITY_SIZE};
@@ -25,6 +23,7 @@ pub use ends::{StmtEnds, STMT_ENDS};
 mod ownspill;
 mod pull;
 mod raw;
+pub(crate) use raw::{call_program_for_host, inner_ref_at, StmtRef};
 mod slotlife;
 pub use self::image::*;
 pub use self::locks::*;
@@ -209,7 +208,7 @@ pub(crate) struct Inner {
     /// A worker of an admitted statement: its arena draws take W, then reserve at their size (S4, D225); set at each bind.
     pub(crate) w_only: bool,
     /// The statement's reservation while an `Exec` holds the Node (leader only; a worker's draws take capacity, D187).
-    pub(crate) stmt: *const crate::mem::grant::Reservation,
+    pub(crate) stmt: StmtRef,
     /// The `Partials` table `Header.partial` points at: own / consumed regions per pipeline.
     pub(crate) partials: *mut Partials,
     /// `Partials.more`: the open pipeline's consumed regions, every one (`max_consumes` entries).
@@ -1255,7 +1254,7 @@ impl Node {
         };
         partials.own = match self.program.pipelines[q].breaker() {
             Some(b) => {
-                self.inner.home = crate::mem::grow::Home::Slot(&mut self.slots[b.slot as usize]);
+                self.inner.home = crate::mem::grow::Home::slot(&mut self.slots[b.slot as usize]);
                 gravity_abi::word(self.slot_ptr(b.slot))
             }
             None => {
@@ -1330,15 +1329,8 @@ impl Node {
         self.counters.snapshot()
     }
 
-    /// Open `slot` for its producing pipeline: its region mapped at the first open (a
-    /// share-budgeted one grown to `share`, once per larger share, and armed with it); every
-    /// region zeroed over its header prefix.
-    pub(crate) fn stmt_ptr(&self) -> *const crate::mem::grant::Reservation {
+    pub(crate) fn stmt_ref(&self) -> StmtRef {
         self.inner.stmt
-    }
-
-    pub(crate) fn set_stmt(&mut self, stmt: *const crate::mem::grant::Reservation) {
-        self.inner.stmt = stmt;
     }
 
     /// RULE 7: the bound statement's reservation it has not drawn (G's room; 0 unbound or unadmitted).
@@ -1855,7 +1847,7 @@ impl Node {
                     images,
                     1,
                 )?;
-                self.inner.home = crate::mem::grow::Home::Slot(&mut self.slots[b.slot as usize]);
+                self.inner.home = crate::mem::grow::Home::slot(&mut self.slots[b.slot as usize]);
                 gravity_abi::word(self.slot_ptr(b.slot))
             }
             None => {

@@ -142,17 +142,25 @@ impl FileInfo {
 
     #[inline]
     pub fn is_dir(&self) -> bool {
-        self.mode & libc::S_IFMT == libc::S_IFDIR
+        // libc::mode_t is u16 on macOS and u32 on Linux: widen with `as _`
+        // (target pinned by the annotation) so clippy is quiet on Linux.
+        let ifmt: u32 = libc::S_IFMT as _;
+        let kind: u32 = libc::S_IFDIR as _;
+        self.mode & ifmt == kind
     }
 
     #[inline]
     pub fn is_file(&self) -> bool {
-        self.mode & libc::S_IFMT == libc::S_IFREG
+        let ifmt: u32 = libc::S_IFMT as _;
+        let kind: u32 = libc::S_IFREG as _;
+        self.mode & ifmt == kind
     }
 
     #[inline]
     pub fn is_symlink(&self) -> bool {
-        self.mode & libc::S_IFMT == libc::S_IFLNK
+        let ifmt: u32 = libc::S_IFMT as _;
+        let kind: u32 = libc::S_IFLNK as _;
+        self.mode & ifmt == kind
     }
 }
 

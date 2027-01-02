@@ -15,7 +15,7 @@ use ::types_nodes::Node;
 use ::types_portal::params::ParamBind;
 
 use crate::interp::{domain_check_violation, domain_not_null_violation, exec_eval_expr, EvalSlots};
-use crate::steps::{ExprState, OutRef, Step};
+use crate::steps::{cell_write, state_mut, state_ref, ExprState, OutRef, Step};
 
 struct CompiledCheck {
     name: &'static str,
@@ -99,8 +99,8 @@ impl<'mcx> DomainCheckExpr<'mcx> {
     }
 
     pub fn eval(&mut self, value: Datum, isnull: bool) -> PgResult<NullableDatum> {
-        // SAFETY: slot lives in the program's mcx alongside the state.
-        unsafe { self.slot.as_ptr().write(NullableDatum { value, isnull }) };
+        // slot lives in the program's mcx alongside the state.
+        cell_write(self.slot, NullableDatum { value, isnull });
         let mut slots = EvalSlots {
             scan: None,
             inner: None,
@@ -134,9 +134,14 @@ fn rebuild_memo(memo: &mut DomainMemo, mcx: Mcx<'static>) -> PgResult<()> {
     memo.checks.clear();
     for con in memo.cref.constraints() {
         if con.constrainttype == typcache::DomConstraintType::Check {
-            let expr = con
-                .check_expr
-                .expect("CHECK DomainConstraintState carries check_expr");
+            let Some(expr) = con.check_expr else {
+                return Err(Box::new(
+                    ::types_error::PgError::error(
+                        "CHECK DomainConstraintState is missing its check expression",
+                    )
+                    .with_sqlstate(::types_error::ERRCODE_INTERNAL_ERROR),
+                ));
+            };
             memo.checks.push(compile_check(mcx, expr, con.name)?);
         }
     }
@@ -190,16 +195,21 @@ pub fn domain_check_input(
     // Evaluate with the memo temporarily out of the map: a CHECK expression
     // may re-enter this engine for a different domain (map growth would move
     // entries). Ownership round-trips instead of a raw pointer.
-    let mut memo = with_state(|st| st.memos.remove(&domain_type)).unwrap();
-    let mut scratch = match acquire_scratch() {
+    let Some(mut memo) = with_state(|st| st.memos.remove(&domain_type)) else {
+        return Err(Box::new(
+            ::types_error::PgError::error("domain constraint memo missing after prepare")
+                .with_sqlstate(::types_error::ERRCODE_INTERNAL_ERROR),
+        ));
+    };
+    let scratch = match acquire_scratch() {
         Ok(scratch) => scratch,
         Err(error) => {
             with_state(|st| st.memos.insert(domain_type, memo));
             return Err(error);
         }
     };
-    // SAFETY: each active depth owns a stable context until its checks return.
-    let scratch_mcx = unsafe { scratch.as_ref() }.mcx();
+    // each active depth owns a stable context until its checks return.
+    let scratch_mcx = state_ref(scratch).mcx();
     let result = run_checks(
         &mut memo,
         scratch_mcx,
@@ -208,8 +218,8 @@ pub fn domain_check_input(
         domain_type,
         escontext,
     );
-    // SAFETY: run_checks has returned; enclosing calls use separate contexts.
-    unsafe { scratch.as_mut().reset() };
+    // run_checks has returned; enclosing calls use separate contexts.
+    state_mut(scratch).reset();
     with_state(|st| {
         st.depth -= 1;
         st.memos.insert(domain_type, memo)
@@ -236,8 +246,8 @@ pub(super) fn assert_scratch_released() {
     with_state(|st| {
         assert_eq!(st.depth, 0);
         for scratch in &st.scratch {
-            // SAFETY: the context is session-owned and no checks are active.
-            assert_eq!(unsafe { scratch.as_ref() }.used(), 0);
+            // the context is session-owned and no checks are active.
+            assert_eq!(state_ref(*scratch).used(), 0);
         }
     });
 }
@@ -265,20 +275,15 @@ fn run_checks(
             typcache::DomConstraintType::Check => {
                 let check = &mut memo.checks[check_ix];
                 check_ix += 1;
-                let ro = if isnull {
+                // Non-null datum of the domain's own typlen class: only a
+                // by-ref varlena can hold a read/write expanded object.
+                let ro = if isnull || memo.typlen != -1 {
                     value
                 } else {
-                    // SAFETY: non-null datum of the domain's own typlen class.
-                    unsafe {
-                        ::datum::expandeddatum::make_expanded_object_read_only(
-                            value,
-                            isnull,
-                            memo.typlen,
-                        )
-                    }
+                    crate::interp::make_readonly_datum(value)
                 };
-                // SAFETY: slot is an engine-mcx allocation owned by this memo.
-                unsafe { check.slot.write(NullableDatum { value: ro, isnull }) };
+                // slot is an engine-mcx allocation owned by this memo.
+                cell_write(check.slot, NullableDatum { value: ro, isnull });
                 // SAFETY: scratch outlives this eval; re-armed every call.
                 unsafe { check.state.arm_result_mcx_raw(scratch_mcx) };
                 let r = exec_eval_expr(&mut check.state, &mut EvalSlots::default())?;
@@ -302,26 +307,25 @@ mod tests {
 
     #[test]
     fn nested_scratch_preserves_outer_allocations() {
-        let mut outer = acquire_scratch().unwrap();
-        // SAFETY: outer remains active until the end of this test.
-        let outer_mcx = unsafe { outer.as_ref() }.mcx();
+        let outer = acquire_scratch().unwrap();
+        // outer remains active until the end of this test.
+        let outer_mcx = state_ref(outer).mcx();
         let value = ::mcx::alloc_leak_in(outer_mcx, [42u8; 1024]).unwrap();
         for _ in 0..16 {
-            let mut inner = acquire_scratch().unwrap();
+            let inner = acquire_scratch().unwrap();
             assert_ne!(outer, inner);
-            // SAFETY: inner has a distinct context and no surviving allocations.
-            unsafe {
-                ::mcx::alloc_leak_in(inner.as_ref().mcx(), [7u8; 1024]).unwrap();
-                inner.as_mut().reset();
-                assert_eq!(inner.as_ref().used(), 0);
-            }
+            // inner has a distinct context and no surviving allocations.
+            let inner_mcx = state_ref(inner).mcx();
+            ::mcx::alloc_leak_in(inner_mcx, [7u8; 1024]).unwrap();
+            state_mut(inner).reset();
+            assert_eq!(state_ref(inner).used(), 0);
             with_state(|st| st.depth -= 1);
             assert_eq!(*value, [42u8; 1024]);
-            // SAFETY: outer is still active and its allocation is live.
-            assert!(unsafe { outer.as_ref() }.used() >= 1024);
+            // outer is still active and its allocation is live.
+            assert!(state_ref(outer).used() >= 1024);
         }
-        // SAFETY: no outer allocations are accessed after this reset.
-        unsafe { outer.as_mut().reset() };
+        // no outer allocations are accessed after this reset.
+        state_mut(outer).reset();
         with_state(|st| st.depth -= 1);
         assert_scratch_released();
     }

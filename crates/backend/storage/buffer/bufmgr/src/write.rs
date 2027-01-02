@@ -5,7 +5,7 @@ use init_small::globals;
 use lwlock::{LWLockAcquire, LWLockHeldByMe, LWLockRelease, LW_SHARED};
 use pgstat::io::{pgstat_count_io_op_time, pgstat_prepare_io_time, IOObject, IOOp};
 use types_core::{BlockNumber, Buffer, Oid, BLCKSZ, INVALID_PROC_NUMBER};
-use types_error::PgResult;
+use types_error::{ErrorLocation, PgResult, ERROR};
 use types_storage::buf::{
     buftag, IOContext, BM_CHECKPOINT_NEEDED, BM_DIRTY, BM_JUST_DIRTIED, BM_PERMANENT, BM_VALID,
 };
@@ -181,7 +181,8 @@ pub(crate) mod checksum {
         for row in 0..rows {
             for (lane, sum) in sums.iter_mut().enumerate() {
                 let off = (row * N_SUMS + lane) * 4;
-                let v = u32::from_ne_bytes(page[off..off + 4].try_into().unwrap());
+                let v =
+                    u32::from_ne_bytes([page[off], page[off + 1], page[off + 2], page[off + 3]]);
                 comp(sum, v);
             }
         }
@@ -201,16 +202,19 @@ pub(crate) mod checksum {
     // the verify side here may not own the image exclusively (uring lane),
     // so mask the word instead of mutating.
     //
-    // # Safety
-    // `page` must be readable for BLCKSZ bytes.
-    pub(crate) unsafe fn page_checksum_raw(page: *const u8, blkno: u32) -> u16 {
+    // Caller contract: `page` must be readable for BLCKSZ bytes.
+    // Kept safe on purpose like PageIsVerified: callers hold a pin/lock for
+    // the image, and the bytes are read through raw unaligned loads (no &[u8]
+    // aliasing promise over a shared page).
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub(crate) fn page_checksum_raw(page: *const u8, blkno: u32) -> u16 {
         let mut sums = CHECKSUM_BASE_OFFSETS;
         let rows = BLCKSZ / (4 * N_SUMS);
         for row in 0..rows {
             for (lane, sum) in sums.iter_mut().enumerate() {
                 let off = (row * N_SUMS + lane) * 4;
-                // SAFETY: off < BLCKSZ, caller contract (unaligned read:
-                // page images are aligned in practice, fixtures may not be).
+                // SAFETY: off + 4 <= BLCKSZ (rows/lane bounds), caller keeps
+                // the page image readable for BLCKSZ bytes.
                 let mut v = unsafe { page.add(off).cast::<u32>().read_unaligned() };
                 if off == 8 {
                     v &= u32::from_ne_bytes([0, 0, 0xff, 0xff]);
@@ -269,9 +273,8 @@ pub(crate) fn with_checksummed_page<R>(
     // content lock touch t_infomask (SetHintBits) and pd_lsn bytes 0..8
     // (MarkBufferDirtyHint, under the buffer header lock), never pd_upper,
     // and every writer of pd_upper holds the content lock EXCLUSIVE, which
-    // our SHARE lock excludes.
-    // SAFETY: caller holds a pin; the page image is BLCKSZ bytes.
-    let is_new = unsafe { u16::from_ne_bytes([*src.add(14), *src.add(15)]) == 0 };
+    // our SHARE lock excludes. Caller holds a pin; the image is BLCKSZ bytes.
+    let is_new = crate::ops::read_page_u16(src, 14) == 0;
     if is_new || !transam_xlog_seams::data_checksums_enabled::call() {
         // Straight write of the live shared image, as C does: no copy, no
         // checksum to invalidate, and a hint bit landing mid-write is
@@ -284,15 +287,15 @@ pub(crate) fn with_checksummed_page<R>(
     PAGE_COPY.with(|c| {
         let mut slot = c.borrow_mut();
         let copy = slot.get_or_insert_with(|| Box::new(PageCopy([0; BLCKSZ])));
-        // SAFETY: distinct buffers; src stays valid under the caller's pin.
-        // This copy IS C's memcpy in PageSetChecksumCopy, including its
-        // tolerance of a hint bit changing mid-copy: the checksum is computed
-        // over whatever snapshot lands, and the shared page is left alone so
-        // no torn value is ever published. (This one racing read is the
-        // residual the type cannot remove — a formally race-free copy needs
-        // the hint-bit *writer* to be atomic too, which is a page-memory
-        // typing change well outside this seam.)
-        unsafe { core::ptr::copy_nonoverlapping(src, copy.0.as_mut_ptr(), BLCKSZ) };
+        // Distinct buffers; src stays valid under the caller's pin. This copy
+        // IS C's memcpy in PageSetChecksumCopy, including its tolerance of a
+        // hint bit changing mid-copy: the checksum is computed over whatever
+        // snapshot lands, and the shared page is left alone so no torn value
+        // is ever published. (This one racing read is the residual the type
+        // cannot remove — a formally race-free copy needs the hint-bit
+        // *writer* to be atomic too, which is a page-memory typing change well
+        // outside this seam.)
+        crate::ops::copy_page_bytes(copy.0.as_mut_ptr(), src, BLCKSZ);
         copy.0[8..10].copy_from_slice(&0u16.to_ne_bytes());
         let sum = checksum::page_checksum(&copy.0, blkno);
         copy.0[8..10].copy_from_slice(&sum.to_ne_bytes());
@@ -313,12 +316,7 @@ pub(crate) fn FlushBuffer(
     let buf_state = LockBufHdr(desc);
     let block = BufferGetBlockPtr(crate::buf_hdr::BufferDescriptorGetBuffer(desc));
     // Page LSN read under the header lock: the content lock may be shared.
-    // SAFETY: pinned page image; pd_lsn is two 4-aligned u32 halves.
-    let recptr = unsafe {
-        let xlogid = block.cast::<u32>().read();
-        let xrecoff = block.add(4).cast::<u32>().read();
-        ((xlogid as u64) << 32) | xrecoff as u64
-    };
+    let recptr = crate::ops::buffer_page_get_lsn(crate::buf_hdr::BufferDescriptorGetBuffer(desc));
     UnlockBufHdr(desc, buf_state & !BM_JUST_DIRTIED);
 
     // WAL-before-data; unlogged pages can carry fake LSNs past insert.
@@ -399,7 +397,7 @@ pub fn FlushDatabaseBuffers(dbid: types_core::Oid) -> PgResult<()> {
 
         let buf_state = LockBufHdr(desc);
         if desc.tag().dbOid == dbid && buf_state & (BM_VALID | BM_DIRTY) == (BM_VALID | BM_DIRTY) {
-            PinBuffer_Locked(desc);
+            PinBuffer_Locked(desc)?;
             LWLockAcquire(&desc.content_lock, LW_SHARED, globals::MyProcNumber())?;
             let flush_result = FlushBuffer(desc, IOContext::IOCONTEXT_NORMAL);
             LWLockRelease(&desc.content_lock)?;
@@ -458,7 +456,7 @@ pub fn FlushRelationsAllBuffers(rels: &[RelFileLocatorBackend]) -> PgResult<()> 
         if crate::drop_buffers::tag_matches(&desc.tag(), &rlocator)
             && buf_state & (BM_VALID | BM_DIRTY) == (BM_VALID | BM_DIRTY)
         {
-            PinBuffer_Locked(desc);
+            PinBuffer_Locked(desc)?;
             LWLockAcquire(&desc.content_lock, LW_SHARED, globals::MyProcNumber())?;
             let flush_result = FlushBuffer(desc, IOContext::IOCONTEXT_NORMAL);
             LWLockRelease(&desc.content_lock)?;
@@ -496,7 +494,7 @@ pub(crate) fn SyncOneBuffer(
         return Ok(result);
     }
 
-    PinBuffer_Locked(desc);
+    PinBuffer_Locked(desc)?;
     LWLockAcquire(&desc.content_lock, LW_SHARED, globals::MyProcNumber())?;
     let flush_result = FlushBuffer(desc, IOContext::IOCONTEXT_NORMAL);
     LWLockRelease(&desc.content_lock)?;
@@ -548,6 +546,17 @@ fn barrier_check() -> PgResult<()> {
         procsignal_seams::process_proc_signal_barrier::call()?;
     }
     Ok(())
+}
+
+#[cold]
+fn checkpoint_scratch_error(message: &'static str) -> Box<types_error::PgError> {
+    Box::new(
+        types_error::PgError::new(ERROR, message).with_error_location(ErrorLocation::new(
+            file!(),
+            line!() as i32,
+            "BufferSync",
+        )),
+    )
 }
 
 pub fn BufferSync(flags: i32) -> PgResult<()> {
@@ -644,7 +653,11 @@ pub fn BufferSync(flags: i32) -> PgResult<()> {
                     ..CkptTsStatus::default()
                 });
             }
-            scratch.per_ts.last_mut().expect("just ensured").num_to_scan += 1;
+            let last = scratch
+                .per_ts
+                .last_mut()
+                .ok_or_else(|| checkpoint_scratch_error("checkpoint tablespace status missing"))?;
+            last.num_to_scan += 1;
             barrier_check()?;
         }
 
@@ -658,14 +671,18 @@ pub fn BufferSync(flags: i32) -> PgResult<()> {
         let mut num_written: i32 = 0;
         let mut live = scratch.per_ts.len();
         while live > 0 {
-            let ts_i = scratch
+            let Some(ts_i) = scratch
                 .per_ts
                 .iter()
                 .enumerate()
                 .filter(|(_, s)| s.num_scanned < s.num_to_scan)
                 .min_by(|a, b| a.1.progress.total_cmp(&b.1.progress))
                 .map(|(i, _)| i)
-                .expect("live > 0");
+            else {
+                return Err(checkpoint_scratch_error(
+                    "checkpoint scan lost a live tablespace",
+                ));
+            };
 
             let buf_id = scratch.items[scratch.per_ts[ts_i].index as usize].buf_id;
             let desc = GetBufferDescriptor(buf_id);

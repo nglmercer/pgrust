@@ -16,9 +16,96 @@ use ::types_tuple::TupleDescData;
 use core::ptr::NonNull;
 
 use crate::steps::{
-    AggPerGroup, CmpOp, ExprState, FuncCall, FuncFrame, Kernel, OutRef, SlotSrc, Step,
-    EEO_FLAG_IS_QUAL,
+    cell_at, cell_read, cell_write, datum_image_bytes, datum_is_4b_u, datum_plain_payload,
+    raw_copy, raw_ref, state_mut, state_ref, AggPerGroup, CmpOp, ExprState, FuncCall, FuncFrame,
+    Kernel, OutRef, SlotSrc, Step, EEO_FLAG_IS_QUAL,
 };
+
+/// Audited lifetime erasures for arena-backed carriers restamped `'static`
+/// into plan-lifetime state. Every caller stores the erased value in a state
+/// owned by the compile `'mcx` arena (or a query-lifetime plan object) that
+/// outlives every evaluation; the value is never dropped by the arena, and
+/// nothing from the original lifetime can outlive that arena.
+#[inline(always)]
+fn erase_mcx_lifetime(mcx: Mcx<'_>) -> Mcx<'static> {
+    // SAFETY: caller arena outlives every evaluation reading the restamped
+    // value (compile-mcx state/plan contract documented above).
+    unsafe { core::mem::transmute::<Mcx<'_>, Mcx<'static>>(mcx) }
+}
+
+#[inline(always)]
+pub(crate) fn erase_tupdesc_lifetime(desc: TupleDescData<'_>) -> TupleDescData<'static> {
+    // SAFETY: descriptor's referents live in the compile mcx/typcache outliving
+    // every evaluation (callers allocate the descriptor in plan-lifetime mcx).
+    unsafe { core::mem::transmute::<TupleDescData<'_>, TupleDescData<'static>>(desc) }
+}
+
+#[inline(always)]
+fn erase_static_str(s: &str) -> &'static str {
+    // Node/parse strings live in the query arena outliving the plan (or are
+    // compile-time literals); callers only store the pointer in plan state.
+    raw_ref(s as *const str)
+}
+
+#[inline(always)]
+fn erase_static_bytes(s: &[u8]) -> &'static [u8] {
+    // As erase_static_str — node string bytes outlive the plan.
+    raw_ref(s as *const [u8])
+}
+
+#[inline(always)]
+fn erase_node_fn_expr(node: &Node<'_>) -> FnExprErased {
+    // SAFETY: node is the arena-leaked expression node stored in the plan's
+    // FmgrInfo carrier; from_node_ref's contract is the plan lifetime.
+    unsafe {
+        let stored = core::mem::transmute::<&Node<'_>, &Node<'static>>(node);
+        FnExprErased::from_node_ref(stored)
+    }
+}
+
+#[inline(always)]
+fn erase_win_wfuncnos<'a, 'node>(p: NonNull<[(Node<'static>, u32)]>) -> &'a [(Node<'node>, u32)] {
+    let _ = core::marker::PhantomData::<&'a ()>;
+    // The stash holds the parent window projection's live wfuncnos slice for
+    // the synchronous SubPlan compile; only its lifetime narrows.
+    raw_ref(p.as_ptr() as *const [(Node<'node>, u32)])
+}
+
+#[inline(always)]
+fn raw_slice_ptr<'a, T>(p: NonNull<[T]>) -> &'a [T] {
+    // Caller holds the non-null slice pointer inside its live bind lifetime;
+    // only the borrow lifetime is narrowed to that bind.
+    raw_ref(p.as_ptr())
+}
+
+#[inline(always)]
+fn erase_argtypes_lifetime(s: &[Oid]) -> &'static [Oid] {
+    // Caller leaked the arg-type array into the query arena before building
+    // the plan (spec.arg_types arena contract).
+    raw_ref(s as *const [Oid])
+}
+
+#[inline(always)]
+fn erase_fn_expr_ref(node: &::types_core::fmgr::AggFnArgTypes) -> FnExprErased {
+    // SAFETY: node is the arena-backed carrier referenced by the plan's
+    // FmgrInfo; from_node_ref's contract is upheld by that plan lifetime.
+    unsafe { FnExprErased::from_node_ref(node) }
+}
+
+#[inline(always)]
+fn erase_slot_lifetime<'mcx>(
+    p: NonNull<::types_slot::SlotData<'mcx>>,
+) -> NonNull<::types_slot::SlotData<'static>> {
+    // Slot backing lives in the plan mcx outliving every evaluation; only the
+    // type lifetime is erased for plan-owned state.
+    p.cast()
+}
+
+#[inline(always)]
+fn zero_bytes(dst: *mut u8, len: usize) {
+    // SAFETY: caller passes a fresh exclusive allocation of `len` bytes.
+    unsafe { core::ptr::write_bytes(dst, 0, len) };
+}
 
 // Bindings into the AggState's once-allocated result arrays.
 #[derive(Clone, Copy)]
@@ -86,12 +173,12 @@ pub(crate) enum Bind<'a, 'mcx> {
 impl<'a, 'mcx> Bind<'a, 'mcx> {
     fn from_agg(agg: AggBind) -> Self {
         match agg.win {
-            // SAFETY: `win` is set only by `erase_bind` from a live WinBind,
-            // and every compile carrying it runs inside that bind's lifetime
+            // `win` is set only by `erase_bind` from a live WinBind, and
+            // every compile carrying it runs inside that bind's lifetime
             // (SubPlan init is synchronous within the parent's compile).
             Some(w) => Bind::Win(WinBind {
                 agg,
-                wfuncnos: unsafe { &*(w.as_ptr() as *const [(Node<'mcx>, u32)]) },
+                wfuncnos: raw_slice_ptr(w),
             }),
             None => Bind::Agg(agg),
         }
@@ -101,12 +188,10 @@ impl<'a, 'mcx> Bind<'a, 'mcx> {
         match self {
             Bind::Agg(a) => a,
             Bind::Win(w) => AggBind {
-                // SAFETY: a non-null slice pointer; only the lifetime is erased.
-                win: Some(unsafe {
-                    NonNull::new_unchecked(
-                        w.wfuncnos as *const [(Node<'mcx>, u32)] as *mut [(Node<'static>, u32)],
-                    )
-                }),
+                // a non-null slice pointer; only the lifetime is erased.
+                win: NonNull::new(
+                    w.wfuncnos as *const [(Node<'mcx>, u32)] as *mut [(Node<'static>, u32)],
+                ),
                 ..w.agg
             },
         }
@@ -128,6 +213,60 @@ fn feature_unported(what: &str) -> Box<PgError> {
         PgError::error(format!("{what} is not yet implemented"))
             .with_sqlstate(ERRCODE_FEATURE_NOT_SUPPORTED),
     )
+}
+
+/// A malformed plan/expression shape that the planner guarantees cannot
+/// occur. Return a typed internal error instead of panicking; the C twin
+/// raises elog(ERROR) for these invariant violations.
+#[track_caller]
+#[cold]
+#[inline(never)]
+fn internal_error(what: impl Into<String>) -> Box<PgError> {
+    Box::new(PgError::error(what.into()).with_sqlstate(::types_error::ERRCODE_INTERNAL_ERROR))
+}
+
+/// Fallible variant of `Node::as_*`: checks the tag and converts a mismatch
+/// into a typed internal error rather than a panic.
+#[inline]
+fn expect_node_as<'mcx, T>(
+    node: Node<'mcx>,
+    what: &str,
+    get: fn(Node<'mcx>) -> Option<&'mcx T>,
+) -> PgResult<&'mcx T> {
+    get(node).ok_or_else(|| {
+        internal_error(format!(
+            "{what}: expected node tag, got {:?}",
+            node.node_tag()
+        ))
+    })
+}
+
+/// Fallible generic node-variant cast (for node variants without an `as_*`).
+#[inline]
+fn expect_node_variant<'mcx, T: ::types_nodes::NodeVariant<'mcx>>(
+    node: Node<'mcx>,
+    what: &str,
+) -> PgResult<&'mcx T> {
+    node.as_variant::<T>()
+        .ok_or_else(|| internal_error(format!("{what}: unexpected node tag {:?}", node.node_tag())))
+}
+
+/// Require a field the planner/parser always fills on this node shape.
+#[inline]
+fn require_field<T>(field: Option<T>, what: &str) -> PgResult<T> {
+    field.ok_or_else(|| internal_error(format!("missing required node field: {what}")))
+}
+
+#[inline]
+fn array_layout<T>(n: usize, what: &str) -> PgResult<core::alloc::Layout> {
+    core::alloc::Layout::array::<T>(n)
+        .map_err(|_| internal_error(format!("{what}: layout size overflow")))
+}
+
+#[inline]
+fn sized_layout(size: usize, align: usize, what: &str) -> PgResult<core::alloc::Layout> {
+    core::alloc::Layout::from_size_align(size, align)
+        .map_err(|_| internal_error(format!("{what}: invalid layout")))
 }
 
 // C ExprEvalPushStep's growth shape: 16 steps up front (new_in), doubling.
@@ -550,9 +689,12 @@ fn build_projection_info_ext<'mcx>(
     create_expr_setup_steps(&mut state, mcx, target_list.as_slice(), agg, params, sub)?;
 
     for tle_node in target_list.iter() {
-        let tle = tle_node
-            .as_target_entry()
-            .unwrap_or_else(|| panic!("expected TargetEntry, got tag {:?}", tle_node.node_tag()));
+        let Some(tle) = tle_node.as_target_entry() else {
+            return Err(internal_error(format!(
+                "expected TargetEntry, got tag {:?}",
+                tle_node.node_tag()
+            )));
+        };
         let mut safe_var: Option<&Var<'_>> = None;
         if let Some(variable) = tle.expr.as_var() {
             if variable.varattno > 0 {
@@ -881,17 +1023,17 @@ fn agg_state_node(agg_node: FmNodePtr) -> PgResult<NonNull<::types_fmgr::AggStat
         // Invariant tripwire: a by-ref transition type always comes with an
         // AggStateNode (nodeagg/src/lib.rs:1127; nodewindowagg/src/lib.rs:606-612,
         // passed at :761 and :1225).
-        panic!(
+        return Err(internal_error(
             "by-reference transition type without an AggStateNode: every production \
              caller supplies one (nodeagg/src/lib.rs:1127, \
-             nodewindowagg/src/lib.rs:761 and :1225)"
-        );
+             nodewindowagg/src/lib.rs:761 and :1225)",
+        ));
     };
-    // SAFETY: build-time read of the caller's live node header.
-    assert!(
-        unsafe { p.as_ref().tag } == ::types_fmgr::T_AGG_STATE,
-        "build_agg_trans: by-ref trans context is not an AggStateNode"
-    );
+    if state_ref(p).tag != ::types_fmgr::T_AGG_STATE {
+        return Err(internal_error(
+            "build_agg_trans: by-ref trans context is not an AggStateNode",
+        ));
+    }
     Ok(p.cast())
 }
 
@@ -922,7 +1064,7 @@ fn push_indirect_nullchecked(
     mcx: Mcx<'_>,
     nullcheck: bool,
     cell: NonNull<NonNull<AggPerGroup>>,
-    indirect_step: &dyn Fn(NonNull<NonNull<AggPerGroup>>) -> Step,
+    indirect_step: &dyn Fn(NonNull<NonNull<AggPerGroup>>) -> PgResult<Step>,
 ) -> PgResult<()> {
     let check_ix = state.steps.len();
     if nullcheck {
@@ -935,7 +1077,7 @@ fn push_indirect_nullchecked(
             },
         )?;
     }
-    push_step(state, mcx, indirect_step(cell))?;
+    push_step(state, mcx, indirect_step(cell)?)?;
     if nullcheck {
         let after = state.steps.len() as u32;
         match &mut state.steps[check_ix] {
@@ -964,10 +1106,10 @@ fn build_agg_trans_masked<'mcx>(
             continue;
         }
         for tle in spec.args.iter() {
-            setup_walker(tle, &mut info);
+            setup_walker(tle, &mut info)?;
         }
         if let Some(f) = spec.aggfilter {
-            setup_walker(f, &mut info);
+            setup_walker(f, &mut info)?;
         }
     }
     push_expr_setup_steps(&mut state, mcx, &info, None, params, sub)?;
@@ -988,10 +1130,10 @@ fn build_agg_trans_masked<'mcx>(
             return Err(too_many_args(nargs));
         }
         let mut flinfo = fmgr_core::fmgr_info(spec.transfn_oid)?;
-        // SAFETY: arg_types is arena-backed for the query (leaked into
-        // es_query_cxt by the caller) and this flinfo dies with the plan it
-        // serves — from_node_ref's contract; the carrier stays drop-free.
-        let argtypes: &'static [Oid] = unsafe { core::mem::transmute(spec.arg_types) };
+        // arg_types is arena-backed for the query (leaked into es_query_cxt
+        // by the caller) and this flinfo dies with the plan it serves —
+        // from_node_ref's contract; the carrier stays drop-free.
+        let argtypes: &'static [Oid] = erase_argtypes_lifetime(spec.arg_types);
         // C build_aggregate_transfn_expr: the fake FuncExpr returns the
         // transition type (carrier slot 0). Unit rigs pass an empty slice;
         // InvalidOid keeps polymorphic resolution declining as before.
@@ -1008,8 +1150,8 @@ fn build_agg_trans_masked<'mcx>(
                 inputcollid: spec.inputcollid,
             },
         )?;
-        // SAFETY: agg_argtypes is arena-backed for the query, see above.
-        flinfo.fn_expr = Some(unsafe { FnExprErased::from_node_ref(agg_argtypes) });
+        // agg_argtypes is arena-backed for the query, see above.
+        flinfo.fn_expr = Some(erase_fn_expr_ref(agg_argtypes));
         if flinfo.fn_retset {
             return Err(retset_error());
         }
@@ -1020,8 +1162,8 @@ fn build_agg_trans_masked<'mcx>(
             continue;
         }
         let frame = FuncFrame::new_in(mcx, flinfo, nargs as u16, spec.inputcollid)?;
-        // SAFETY: fresh frame image; the caller's agg_node outlives the program.
-        unsafe { crate::steps::fcinfo_mut(frame.fcinfo, nargs as u16).context = agg_node };
+        // fresh frame image; the caller's agg_node outlives the program.
+        frame.fcinfo_mut().context = agg_node;
         let frame_ix = state.frames.len() as u32;
         let call = FuncCall {
             fcinfo: frame.fcinfo,
@@ -1057,8 +1199,8 @@ fn build_agg_trans_masked<'mcx>(
             let ds_flinfo = fmgr_core::fmgr_info(spec.deserialfn_oid)?;
             let ds_strict = ds_flinfo.fn_strict;
             let ds_frame = FuncFrame::new_in(mcx, ds_flinfo, 2, 0)?;
-            // SAFETY: fresh frame image; agg_node outlives the program.
-            unsafe { crate::steps::fcinfo_mut(ds_frame.fcinfo, 2).context = agg_node };
+            // fresh frame image; agg_node outlives the program.
+            ds_frame.fcinfo_mut().context = agg_node;
             let ds_ix = state.frames.len() as u32;
             let ds_call = FuncCall {
                 fcinfo: ds_frame.fcinfo,
@@ -1071,25 +1213,22 @@ fn build_agg_trans_masked<'mcx>(
                 .try_reserve(1)
                 .map_err(|_| mcx.oom(core::mem::size_of::<FuncFrame<'_>>()))?;
             state.frames.push(ds_frame);
-            let tle = spec
-                .args
-                .iter()
-                .next()
-                .expect("combining Aggref has one argument")
-                .as_target_entry()
-                .expect("Aggref.args cell is a TargetEntry");
-            // SAFETY: slots 0/1 of the 2-arg ds fcinfo image; slot 1 is C's
+            let tle_node =
+                require_field(spec.args.iter().next(), "combining Aggref has one argument")?;
+            let tle = expect_node_as(tle_node, "Aggref.args cell", Node::as_target_entry)?;
+            // slots 0/1 of the 2-arg ds fcinfo image; slot 1 is C's
             // type-safety dummy, written once at build time.
-            let ds_arg0 = OutRef(unsafe { crate::steps::arg_slot_of(ds_call.fcinfo, 0) });
-            unsafe {
-                crate::steps::arg_slot_of(ds_call.fcinfo, 1).write(::datum::NullableDatum {
+            let ds_arg0 = OutRef(ds_call.arg_slot(0));
+            cell_write(
+                ds_call.arg_slot(1),
+                ::datum::NullableDatum {
                     value: ::datum::Datum::null(),
                     isnull: false,
-                })
-            };
+                },
+            );
             init_expr_rec(tle.expr, &mut state, mcx, ds_arg0, None, params, None)?;
-            // SAFETY: slot 1 of the nargs >= 2 trans fcinfo image.
-            let trans_arg1 = OutRef(unsafe { crate::steps::arg_slot_of(call.fcinfo, 1) });
+            // slot 1 of the nargs >= 2 trans fcinfo image.
+            let trans_arg1 = OutRef(call.arg_slot(1));
             if ds_strict {
                 ds_bailout = Some(state.steps.len());
                 push_step(
@@ -1114,17 +1253,17 @@ fn build_agg_trans_masked<'mcx>(
         } else {
             let mut argno = 0usize;
             for tle_node in spec.args.iter() {
-                let tle = tle_node.as_target_entry().unwrap_or_else(|| {
-                    panic!(
+                let Some(tle) = tle_node.as_target_entry() else {
+                    return Err(internal_error(format!(
                         "Aggref.args cell: expected TargetEntry, got {:?}",
                         tle_node.node_tag()
-                    )
-                });
+                    )));
+                };
                 if tle.resjunk {
                     continue;
                 }
-                // SAFETY: argno + 1 <= num_trans_inputs < nargs of `call.fcinfo`.
-                let arg_out = OutRef(unsafe { crate::steps::arg_slot_of(call.fcinfo, argno + 1) });
+                // argno + 1 <= num_trans_inputs < nargs of `call.fcinfo`.
+                let arg_out = OutRef(call.arg_slot(argno + 1));
                 init_expr_rec(tle.expr, &mut state, mcx, arg_out, None, params, sub)?;
                 argno += 1;
             }
@@ -1132,8 +1271,8 @@ fn build_agg_trans_masked<'mcx>(
         }
         let mut bailout: Option<usize> = None;
         if fn_strict && num_trans_inputs > 0 {
-            // SAFETY: slot 1 of the nargs >= 2 fcinfo image (C's &args[1]).
-            let args1 = unsafe { crate::steps::arg_slot_of(call.fcinfo, 1) };
+            // slot 1 of the nargs >= 2 fcinfo image (C's &args[1]).
+            let args1 = call.arg_slot(1);
             let step = if num_trans_inputs == 1 {
                 Step::AggStrictInputCheck1 {
                     arg: args1,
@@ -1159,29 +1298,33 @@ fn build_agg_trans_masked<'mcx>(
         // Sorted grouping sets with their own aggcontexts (nodeagg).
         let set_agg = match (&mode, agg_node) {
             (PergroupMode::Sets(_) | PergroupMode::Mixed(..), Some(p))
-                // SAFETY: build-time read of the caller's live node header.
-                if unsafe { p.as_ref().tag } == ::types_fmgr::T_AGG_STATE =>
+                if state_ref(p).tag == ::types_fmgr::T_AGG_STATE =>
             {
                 let agg = p.cast::<::types_fmgr::AggStateNode>();
-                // SAFETY: tag checked; the node outlives the program.
-                (unsafe { agg.as_ref() }.num_set_contexts() > 0).then_some(agg)
+                // tag checked; the node outlives the program.
+                (state_ref(agg).num_set_contexts() > 0).then_some(agg)
             }
             _ => None,
         };
         // One fixed-pergroup step (byval or by-ref) — Fixed and per-set modes.
-        let fixed_step = |pergroup: NonNull<AggPerGroup>| -> Step {
+        let need_byref_agg = || -> PgResult<NonNull<::types_fmgr::AggStateNode>> {
+            byref_agg.ok_or_else(|| {
+                internal_error("by-ref transtype resolved no AggStateNode at compile")
+            })
+        };
+        let fixed_step = |pergroup: NonNull<AggPerGroup>| -> PgResult<Step> {
             if spec.transtype_byval {
-                match (fn_strict, init_strict) {
+                Ok(match (fn_strict, init_strict) {
                     (_, true) => Step::AggPlainTransInitStrictByVal { call, pergroup },
                     (true, false) => Step::AggPlainTransStrictByVal { call, pergroup },
                     (false, false) => Step::AggPlainTransByVal { call, pergroup },
-                }
+                })
             } else {
                 let byref = crate::steps::AggByRef {
-                    agg: byref_agg.expect("by-ref transtype resolved the AggState above"),
+                    agg: need_byref_agg()?,
                     translen: spec.transtype_len,
                 };
-                match (fn_strict, spec.init_value_is_null) {
+                Ok(match (fn_strict, spec.init_value_is_null) {
                     (true, true) => Step::AggPlainTransInitStrictByRef {
                         call,
                         pergroup,
@@ -1197,12 +1340,12 @@ fn build_agg_trans_masked<'mcx>(
                         pergroup,
                         byref,
                     },
-                }
+                })
             }
         };
-        let indirect_step = |base: NonNull<NonNull<AggPerGroup>>| -> Step {
+        let indirect_step = |base: NonNull<NonNull<AggPerGroup>>| -> PgResult<Step> {
             if spec.transtype_byval {
-                match (fn_strict, init_strict) {
+                Ok(match (fn_strict, init_strict) {
                     (_, true) => Step::AggTransInitStrictByValIndirect {
                         call,
                         base,
@@ -1218,14 +1361,14 @@ fn build_agg_trans_masked<'mcx>(
                         base,
                         transno: transno as u16,
                     },
-                }
+                })
             } else {
                 let byref = crate::steps::AggByRef {
-                    agg: byref_agg.expect("by-ref transtype resolved the AggState above"),
+                    agg: need_byref_agg()?,
                     translen: spec.transtype_len,
                 };
                 let transno = transno as u16;
-                match (fn_strict, spec.init_value_is_null) {
+                Ok(match (fn_strict, spec.init_value_is_null) {
                     (true, true) => Step::AggTransInitStrictByRefIndirect {
                         call,
                         base,
@@ -1244,7 +1387,7 @@ fn build_agg_trans_masked<'mcx>(
                         transno,
                         byref,
                     },
-                }
+                })
             }
         };
         if let Some((aggref, shared)) = spec.cur_agg {
@@ -1252,21 +1395,21 @@ fn build_agg_trans_masked<'mcx>(
                 &mut state,
                 mcx,
                 Step::AggSetCurrent {
-                    agg: byref_agg.expect("cur_agg resolved the AggState above"),
+                    agg: need_byref_agg()?,
                     aggref,
                     shared,
                 },
             )?;
         }
         match &mode {
-            PergroupMode::Fixed => push_step(&mut state, mcx, fixed_step(spec.pergroup))?,
+            PergroupMode::Fixed => push_step(&mut state, mcx, fixed_step(spec.pergroup)?)?,
             PergroupMode::Sets(bases) => {
                 for (setno, &base) in bases.iter().enumerate() {
                     push_select_set(&mut state, mcx, set_agg, Some(setno))?;
-                    // SAFETY: transno < numtrans slots of each once-allocated
-                    // per-set pergroup array (nodeAgg contract).
-                    let pergroup = unsafe { NonNull::new_unchecked(base.as_ptr().add(transno)) };
-                    push_step(&mut state, mcx, fixed_step(pergroup))?;
+                    // transno < numtrans slots of each once-allocated per-set
+                    // pergroup array (nodeAgg contract).
+                    let pergroup = cell_at(base, transno);
+                    push_step(&mut state, mcx, fixed_step(pergroup)?)?;
                 }
                 push_select_set(&mut state, mcx, set_agg, None)?;
             }
@@ -1276,9 +1419,9 @@ fn build_agg_trans_masked<'mcx>(
             PergroupMode::Mixed(bases, cells) => {
                 for (setno, &base) in bases.iter().enumerate() {
                     push_select_set(&mut state, mcx, set_agg, Some(setno))?;
-                    // SAFETY: as PergroupMode::Sets.
-                    let pergroup = unsafe { NonNull::new_unchecked(base.as_ptr().add(transno)) };
-                    push_step(&mut state, mcx, fixed_step(pergroup))?;
+                    // as PergroupMode::Sets.
+                    let pergroup = cell_at(base, transno);
+                    push_step(&mut state, mcx, fixed_step(pergroup)?)?;
                 }
                 push_select_set(&mut state, mcx, set_agg, None)?;
                 for &cell in cells.iter() {
@@ -1349,14 +1492,14 @@ fn build_agg_trans_ordered<'mcx>(
         )?;
     }
     for (argno, tle_node) in spec.args.iter().enumerate() {
-        let tle = tle_node.as_target_entry().unwrap_or_else(|| {
-            panic!(
+        let Some(tle) = tle_node.as_target_entry() else {
+            return Err(internal_error(format!(
                 "Aggref.args cell: expected TargetEntry, got {:?}",
                 tle_node.node_tag()
-            )
-        });
-        // SAFETY: argno < the nodeagg-owned num-inputs scratch array length.
-        let out = OutRef(unsafe { NonNull::new_unchecked(ord.scratch.as_ptr().add(argno)) });
+            )));
+        };
+        // argno < the nodeagg-owned num-inputs scratch array length.
+        let out = OutRef(cell_at(ord.scratch, argno));
         init_expr_rec(tle.expr, state, mcx, out, None, params, sub)?;
     }
     let mut bailout: Option<usize> = None;
@@ -1433,11 +1576,14 @@ pub fn exec_build_hash32_from_attrs<'mcx>(
 
     let mut first = true;
     if init_value != 0 {
-        let out = if num_cols > 0 {
-            OutRef(iresult.expect("multi-part hash requires an intermediate slot"))
-        } else {
-            state.result_out()
-        };
+        let out =
+            if num_cols > 0 {
+                OutRef(iresult.ok_or_else(|| {
+                    internal_error("multi-part hash requires an intermediate slot")
+                })?)
+            } else {
+                state.result_out()
+            };
         push_step(
             &mut state,
             mcx,
@@ -1480,8 +1626,8 @@ pub fn exec_build_hash32_from_attrs<'mcx>(
             .map_err(|_| mcx.oom(core::mem::size_of::<FuncFrame<'_>>()))?;
         state.frames.push(frame);
 
-        // SAFETY: arg 0 of the frame's freshly allocated 1-arg fcinfo.
-        let arg_out = OutRef(unsafe { crate::steps::arg_slot_of(call.fcinfo, 0) });
+        // arg 0 of the frame's freshly allocated 1-arg fcinfo.
+        let arg_out = OutRef(call.arg_slot(0));
         let vartype = desc.attrs[attnum as usize].atttypid;
         push_step(
             &mut state,
@@ -1493,17 +1639,21 @@ pub fn exec_build_hash32_from_attrs<'mcx>(
             },
         )?;
 
-        let out = if i == num_cols - 1 {
-            state.result_out()
-        } else {
-            OutRef(iresult.expect("multi-part hash requires an intermediate slot"))
-        };
+        let out =
+            if i == num_cols - 1 {
+                state.result_out()
+            } else {
+                OutRef(iresult.ok_or_else(|| {
+                    internal_error("multi-part hash requires an intermediate slot")
+                })?)
+            };
         let step = if first {
             Step::HashDatumFirst { call, out }
         } else {
             Step::HashDatumNext32 {
                 call,
-                iresult: iresult.expect("NEXT32 requires an intermediate slot"),
+                iresult: iresult
+                    .ok_or_else(|| internal_error("NEXT32 requires an intermediate slot"))?,
                 out,
             }
         };
@@ -1577,7 +1727,7 @@ pub fn exec_build_hash32_from_exprs<'mcx>(
 
     let mut info = SetupInfo::default();
     for k in hash_exprs.iter() {
-        setup_walker(k, &mut info);
+        setup_walker(k, &mut info)?;
     }
     assert!(
         info.last_scan == 0,
@@ -1600,11 +1750,14 @@ pub fn exec_build_hash32_from_exprs<'mcx>(
 
     let mut first = true;
     if init_value != 0 {
-        let out = if num_cols > 0 {
-            OutRef(iresult.expect("multi-part hash requires an intermediate slot"))
-        } else {
-            state.result_out()
-        };
+        let out =
+            if num_cols > 0 {
+                OutRef(iresult.ok_or_else(|| {
+                    internal_error("multi-part hash requires an intermediate slot")
+                })?)
+            } else {
+                state.result_out()
+            };
         push_step(
             &mut state,
             mcx,
@@ -1632,17 +1785,20 @@ pub fn exec_build_hash32_from_exprs<'mcx>(
             .map_err(|_| mcx.oom(core::mem::size_of::<FuncFrame<'_>>()))?;
         state.frames.push(frame);
 
-        // SAFETY: arg 0 of the frame's freshly allocated 1-arg fcinfo.
-        let arg_out = OutRef(unsafe { crate::steps::arg_slot_of(call.fcinfo, 0) });
+        // arg 0 of the frame's freshly allocated 1-arg fcinfo.
+        let arg_out = OutRef(call.arg_slot(0));
         // C ExecBuildHash32Expr compiles key exprs with the parent planstate,
         // so SubPlans are legal in hash keys.
         init_expr_rec(k, &mut state, mcx, arg_out, None, params, sub)?;
 
-        let out = if i == num_cols - 1 {
-            state.result_out()
-        } else {
-            OutRef(iresult.expect("multi-part hash requires an intermediate slot"))
-        };
+        let out =
+            if i == num_cols - 1 {
+                state.result_out()
+            } else {
+                OutRef(iresult.ok_or_else(|| {
+                    internal_error("multi-part hash requires an intermediate slot")
+                })?)
+            };
         // C: `opstrict[i] && !keep_nulls ? strict_opcode : opcode`; jumpdone
         // is fixed up to the DoneReturn index below (C's adjust_jumps).
         let strict_abort = hash_strict[i] && !keep_nulls;
@@ -1655,12 +1811,14 @@ pub fn exec_build_hash32_from_exprs<'mcx>(
             },
             (false, false) => Step::HashDatumNext32 {
                 call,
-                iresult: iresult.expect("NEXT32 requires an intermediate slot"),
+                iresult: iresult
+                    .ok_or_else(|| internal_error("NEXT32 requires an intermediate slot"))?,
                 out,
             },
             (false, true) => Step::HashDatumNext32Strict {
                 call,
-                iresult: iresult.expect("NEXT32 requires an intermediate slot"),
+                iresult: iresult
+                    .ok_or_else(|| internal_error("NEXT32 requires an intermediate slot"))?,
                 jumpdone: u32::MAX,
                 out,
             },
@@ -1749,7 +1907,9 @@ pub fn exec_build_grouping_equal<'mcx>(
         return Ok(state);
     }
 
-    let maxatt = key_col_idx.iter().copied().max().unwrap();
+    let Some(maxatt) = key_col_idx.iter().copied().max() else {
+        return Err(internal_error("grouping equal with no key columns"));
+    };
     push_step(
         &mut state,
         mcx,
@@ -1786,13 +1946,8 @@ pub fn exec_build_grouping_equal<'mcx>(
             .map_err(|_| mcx.oom(core::mem::size_of::<FuncFrame<'_>>()))?;
         state.frames.push(frame);
 
-        // SAFETY: args 0/1 of the frame's freshly allocated 2-arg fcinfo.
-        let (arg0, arg1) = unsafe {
-            (
-                OutRef(crate::steps::arg_slot_of(call.fcinfo, 0)),
-                OutRef(crate::steps::arg_slot_of(call.fcinfo, 1)),
-            )
-        };
+        // args 0/1 of the frame's freshly allocated 2-arg fcinfo.
+        let (arg0, arg1) = (OutRef(call.arg_slot(0)), OutRef(call.arg_slot(1)));
         let ltype = ldesc.attrs[attnum as usize].atttypid;
         let rtype = rdesc.attrs[attnum as usize].atttypid;
         push_step(
@@ -1887,13 +2042,8 @@ pub fn exec_build_param_set_equal<'mcx>(
             .map_err(|_| mcx.oom(core::mem::size_of::<FuncFrame<'_>>()))?;
         state.frames.push(frame);
 
-        // SAFETY: args 0/1 of the frame's freshly allocated 2-arg fcinfo.
-        let (arg0, arg1) = unsafe {
-            (
-                OutRef(crate::steps::arg_slot_of(call.fcinfo, 0)),
-                OutRef(crate::steps::arg_slot_of(call.fcinfo, 1)),
-            )
-        };
+        // args 0/1 of the frame's freshly allocated 2-arg fcinfo.
+        let (arg0, arg1) = (OutRef(call.arg_slot(0)), OutRef(call.arg_slot(1)));
         // left arg: EEOP_INNER_VAR attno; right arg: EEOP_OUTER_VAR attno —
         // both typed from the one shared descriptor (C: att->atttypid).
         push_step(
@@ -1936,8 +2086,8 @@ pub(crate) fn alloc_nullable_datum(mcx: Mcx<'_>) -> PgResult<NonNull<::datum::Nu
     let layout = core::alloc::Layout::new::<::datum::NullableDatum>();
     let raw = mcx.allocate(layout).map_err(|_| mcx.oom(layout.size()))?;
     let p: NonNull<::datum::NullableDatum> = raw.cast();
-    // SAFETY: fresh allocation of the exact layout.
-    unsafe { p.write(::datum::NullableDatum::null()) };
+    // fresh allocation of the exact layout.
+    cell_write(p, ::datum::NullableDatum::null());
     Ok(p)
 }
 
@@ -1970,7 +2120,7 @@ fn init_subplan_expr<'mcx>(
     params: ParamBind<'mcx>,
     sub: Option<SubplanCompileEnv>,
 ) -> PgResult<()> {
-    let sp = node.as_sub_plan().expect("SubPlan node");
+    let sp = expect_node_as(node, "SubPlan", Node::as_sub_plan)?;
     let Some(env) = sub else {
         // C ExecInitSubPlanExpr (execExpr.c:2831): no parent plan is
         // elog(ERROR, "SubPlan found with no parent plan") — an ERROR, not
@@ -1983,29 +2133,31 @@ fn init_subplan_expr<'mcx>(
     debug_assert_eq!(sp.parParam.len(), sp.args.len());
     for (paramid, arg) in sp.parParam.iter().zip(sp.args.iter()) {
         init_expr_rec(arg, state, mcx, out, agg, params, sub)?;
-        assert!(
-            paramid >= 0 && (paramid as u32) < params.n_exec,
-            "EEOP_PARAM_SET: paramid {paramid} outside es_param_exec_vals[0..{}]",
-            params.n_exec
-        );
-        let base = params.exec_vals.expect("n_exec > 0 implies a base pointer");
-        // SAFETY: paramid bounds-checked against the once-sized array.
-        let prm = unsafe { NonNull::new_unchecked(base.as_ptr().add(paramid as usize)) };
+        if paramid < 0 || (paramid as u32) >= params.n_exec {
+            return Err(internal_error(format!(
+                "EEOP_PARAM_SET: paramid {paramid} outside es_param_exec_vals[0..{}]",
+                params.n_exec
+            )));
+        }
+        let base = require_field(
+            params.exec_vals,
+            "ExecInitSubPlanExpr: n_exec > 0 implies exec_vals",
+        )?;
+        // paramid bounds-checked against the once-sized array.
+        let prm = cell_at(base, paramid as usize);
         push_step(state, mcx, Step::ParamSet { prm, out })?;
     }
     let aggbind = match agg {
         Some(b) => Some(b.erase()),
         None => env.agg,
     };
-    // SAFETY: env.estate is the caller's live estate (SubplanCompileEnv
-    // contract: no aliasing borrows during compile).
-    let init = env.init.unwrap_or_else(|| {
-        panic!(
+    let Some(init) = env.init else {
+        return Err(internal_error(format!(
             "ExecInitSubPlanExpr (execExpr.c): SubPlan {:?} (plan_id {}) compiled in a \
              query whose PlannedStmt has no subplans",
             sp.plan_name, sp.plan_id
-        )
-    });
+        )));
+    };
     let merge = if state.allow_merge_support {
         Some(merge_action_cell(state, mcx)?)
     } else {
@@ -2013,9 +2165,11 @@ fn init_subplan_expr<'mcx>(
     };
     let stash = SubplanParentWinScope(SUBPLAN_PARENT_WIN.get());
     if let Some(Bind::Win(w)) = agg {
+        // SAFETY: w.wfuncnos is a live non-null slice pointer; only the
+        // lifetime is erased to the parent program's plan lifetime.
         let erased =
             NonNull::new(w.wfuncnos as *const [(Node<'_>, u32)] as *mut [(Node<'static>, u32)])
-                .expect("slice");
+                .ok_or_else(|| internal_error("WindowAgg wfuncnos slice pointer is null"))?;
         SUBPLAN_PARENT_WIN.set(Some((w.agg, erased)));
     }
     let sstate = unsafe { init(env.estate, node, aggbind, merge) };
@@ -2053,8 +2207,8 @@ fn merge_action_cell<'mcx>(
         .allocate(layout)
         .map_err(|_| mcx.oom(layout.size()))?
         .cast::<Option<::types_nodes::nodes_enums::CmdType>>();
-    // SAFETY: fresh exclusive allocation; no action armed yet.
-    unsafe { c.write(None) };
+    // fresh exclusive allocation; no action armed yet.
+    cell_write(c, None);
     state.merge_action_cell = Some(c);
     Ok(c)
 }
@@ -2083,7 +2237,7 @@ pub(crate) fn create_expr_setup_steps<'mcx>(
 ) -> PgResult<()> {
     let mut info = SetupInfo::default();
     for &n in nodes {
-        setup_walker(n, &mut info);
+        setup_walker(n, &mut info)?;
     }
     push_expr_setup_steps(state, mcx, &info, agg, params, sub)
 }
@@ -2162,10 +2316,10 @@ fn push_fetch_steps<'mcx>(
     Ok(())
 }
 
-fn setup_walker<'mcx>(node: Node<'mcx>, info: &mut SetupInfo<'mcx>) {
+fn setup_walker<'mcx>(node: Node<'mcx>, info: &mut SetupInfo<'mcx>) -> PgResult<()> {
     match node.node_tag() {
         NodeTag::T_Var => {
-            let v = node.as_var().unwrap();
+            let v = expect_node_as(node, "Var", Node::as_var)?;
             match v.varno {
                 INNER_VAR => info.last_inner = info.last_inner.max(v.varattno),
                 OUTER_VAR => info.last_outer = info.last_outer.max(v.varattno),
@@ -2190,187 +2344,237 @@ fn setup_walker<'mcx>(node: Node<'mcx>, info: &mut SetupInfo<'mcx>) {
         // caller's econtext.
         NodeTag::T_Aggref | NodeTag::T_WindowFunc | NodeTag::T_GroupingFunc => {}
         NodeTag::T_FuncExpr => {
-            for a in node.as_func_expr().unwrap().args.iter() {
-                setup_walker(a, info);
+            for a in expect_node_as(node, "FuncExpr", Node::as_func_expr)?
+                .args
+                .iter()
+            {
+                setup_walker(a, info)?;
             }
         }
         NodeTag::T_OpExpr => {
-            for a in node.as_op_expr().unwrap().args.iter() {
-                setup_walker(a, info);
+            for a in expect_node_as(node, "OpExpr", Node::as_op_expr)?
+                .args
+                .iter()
+            {
+                setup_walker(a, info)?;
             }
         }
         NodeTag::T_NullIfExpr => {
-            for a in node.as_null_if_expr().unwrap().args.iter() {
-                setup_walker(a, info);
+            for a in expect_node_as(node, "NullIfExpr", Node::as_null_if_expr)?
+                .args
+                .iter()
+            {
+                setup_walker(a, info)?;
             }
         }
-        NodeTag::T_TargetEntry => setup_walker(node.as_target_entry().unwrap().expr, info),
+        NodeTag::T_TargetEntry => setup_walker(
+            expect_node_as(node, "TargetEntry", Node::as_target_entry)?.expr,
+            info,
+        )?,
         NodeTag::T_BoolExpr => {
-            for a in node.as_bool_expr().unwrap().args.iter() {
-                setup_walker(a, info);
+            for a in expect_node_as(node, "BoolExpr", Node::as_bool_expr)?
+                .args
+                .iter()
+            {
+                setup_walker(a, info)?;
             }
         }
         NodeTag::T_MinMaxExpr => {
-            for a in node.as_min_max_expr().unwrap().args.iter() {
-                setup_walker(a, info);
+            for a in expect_node_as(node, "MinMaxExpr", Node::as_min_max_expr)?
+                .args
+                .iter()
+            {
+                setup_walker(a, info)?;
             }
         }
         NodeTag::T_XmlExpr => {
-            let x = node.as_xml_expr().unwrap();
+            let x = expect_node_as(node, "XmlExpr", Node::as_xml_expr)?;
             for a in x.named_args.iter() {
-                setup_walker(a, info);
+                setup_walker(a, info)?;
             }
             for a in x.args.iter() {
-                setup_walker(a, info);
+                setup_walker(a, info)?;
             }
         }
         NodeTag::T_NullTest => {
-            if let Some(a) = node.as_null_test().unwrap().arg {
-                setup_walker(a, info);
+            if let Some(a) = expect_node_as(node, "NullTest", Node::as_null_test)?.arg {
+                setup_walker(a, info)?;
             }
         }
         NodeTag::T_BooleanTest => {
-            if let Some(a) = node.as_boolean_test().unwrap().arg {
-                setup_walker(a, info);
+            if let Some(a) = expect_node_as(node, "BooleanTest", Node::as_boolean_test)?.arg {
+                setup_walker(a, info)?;
             }
         }
         NodeTag::T_DistinctExpr => {
-            for a in node.as_distinct_expr().unwrap().args.iter() {
-                setup_walker(a, info);
+            for a in expect_node_as(node, "DistinctExpr", Node::as_distinct_expr)?
+                .args
+                .iter()
+            {
+                setup_walker(a, info)?;
             }
         }
         NodeTag::T_SubPlan => {
-            let sp = node.as_sub_plan().unwrap();
+            let sp = expect_node_as(node, "SubPlan", Node::as_sub_plan)?;
             // C expr_setup_walker: collect MULTIEXPR SubPlans for eager
             // execution in the setup steps.
             if sp.subLinkType == ::types_nodes::primnodes::SubLinkType::MULTIEXPR_SUBLINK {
                 info.multiexpr_subplans.push(node);
             }
             if let Some(t) = sp.testexpr {
-                setup_walker(t, info);
+                setup_walker(t, info)?;
             }
             for a in sp.args.iter() {
-                setup_walker(a, info);
+                setup_walker(a, info)?;
             }
         }
         NodeTag::T_CaseTestExpr => {}
         NodeTag::T_CaseExpr => {
-            let c = node.as_case_expr().unwrap();
+            let c = expect_node_as(node, "CaseExpr", Node::as_case_expr)?;
             if let Some(a) = c.arg {
-                setup_walker(a, info);
+                setup_walker(a, info)?;
             }
             for w in c.args.iter() {
-                let cw = w.as_case_when().expect("CaseWhen");
+                let cw = expect_node_as(w, "CaseWhen", Node::as_case_when)?;
                 if let Some(e) = cw.expr {
-                    setup_walker(e, info);
+                    setup_walker(e, info)?;
                 }
                 if let Some(r) = cw.result {
-                    setup_walker(r, info);
+                    setup_walker(r, info)?;
                 }
             }
             if let Some(d) = c.defresult {
-                setup_walker(d, info);
+                setup_walker(d, info)?;
             }
         }
-        NodeTag::T_ReturningExpr => setup_walker(node.as_returning_expr().unwrap().retexpr, info),
-        NodeTag::T_RelabelType => setup_walker(node.as_relabel_type().unwrap().arg, info),
-        NodeTag::T_CoerceViaIO => setup_walker(node.as_coerce_via_io().unwrap().arg, info),
+        NodeTag::T_ReturningExpr => setup_walker(
+            expect_node_as(node, "ReturningExpr", Node::as_returning_expr)?.retexpr,
+            info,
+        )?,
+        NodeTag::T_RelabelType => setup_walker(
+            expect_node_as(node, "RelabelType", Node::as_relabel_type)?.arg,
+            info,
+        )?,
+        NodeTag::T_CoerceViaIO => setup_walker(
+            expect_node_as(node, "CoerceViaIO", Node::as_coerce_via_io)?.arg,
+            info,
+        )?,
         NodeTag::T_ArrayCoerceExpr => {
-            let a = node.as_array_coerce_expr().unwrap();
-            setup_walker(a.arg, info);
+            let a = expect_node_as(node, "ArrayCoerceExpr", Node::as_array_coerce_expr)?;
+            setup_walker(a.arg, info)?;
             if let Some(e) = a.elemexpr {
-                setup_walker(e, info);
+                setup_walker(e, info)?;
             }
         }
-        NodeTag::T_ConvertRowtypeExpr => {
-            setup_walker(node.as_convert_rowtype_expr().unwrap().arg, info)
-        }
+        NodeTag::T_ConvertRowtypeExpr => setup_walker(
+            expect_node_as(node, "ConvertRowtypeExpr", Node::as_convert_rowtype_expr)?.arg,
+            info,
+        )?,
         NodeTag::T_ScalarArrayOpExpr => {
-            for a in node.as_scalar_array_op_expr().unwrap().args.iter() {
-                setup_walker(a, info);
+            for a in expect_node_as(node, "ScalarArrayOpExpr", Node::as_scalar_array_op_expr)?
+                .args
+                .iter()
+            {
+                setup_walker(a, info)?;
             }
         }
         NodeTag::T_ArrayExpr => {
-            for e in node.as_array_expr().unwrap().elements.iter() {
-                setup_walker(e, info);
+            for e in expect_node_as(node, "ArrayExpr", Node::as_array_expr)?
+                .elements
+                .iter()
+            {
+                setup_walker(e, info)?;
             }
         }
         NodeTag::T_SubscriptingRef => {
-            let sr = node.as_subscripting_ref().unwrap();
+            let sr = expect_node_as(node, "SubscriptingRef", Node::as_subscripting_ref)?;
             for a in sr.refupperindexpr.iter().flatten() {
-                setup_walker(a, info);
+                setup_walker(a, info)?;
             }
             for a in sr.reflowerindexpr.iter().flatten() {
-                setup_walker(a, info);
+                setup_walker(a, info)?;
             }
             if let Some(a) = sr.refexpr {
-                setup_walker(a, info);
+                setup_walker(a, info)?;
             }
             if let Some(a) = sr.refassgnexpr {
-                setup_walker(a, info);
+                setup_walker(a, info)?;
             }
         }
         NodeTag::T_RowExpr => {
-            for e in node.as_row_expr().unwrap().args.iter() {
-                setup_walker(e, info);
+            for e in expect_node_as(node, "RowExpr", Node::as_row_expr)?
+                .args
+                .iter()
+            {
+                setup_walker(e, info)?;
             }
         }
         NodeTag::T_RowCompareExpr => {
-            let rc = node.as_row_compare_expr().unwrap();
+            let rc = expect_node_as(node, "RowCompareExpr", Node::as_row_compare_expr)?;
             for e in rc.largs.iter().chain(rc.rargs.iter()) {
-                setup_walker(e, info);
+                setup_walker(e, info)?;
             }
         }
-        NodeTag::T_FieldSelect => setup_walker(node.as_field_select().unwrap().arg, info),
+        NodeTag::T_FieldSelect => setup_walker(
+            expect_node_as(node, "FieldSelect", Node::as_field_select)?.arg,
+            info,
+        )?,
         NodeTag::T_FieldStore => {
-            let f = node.as_field_store().unwrap();
-            setup_walker(f.arg, info);
+            let f = expect_node_as(node, "FieldStore", Node::as_field_store)?;
+            setup_walker(f.arg, info)?;
             for e in f.newvals.iter() {
-                setup_walker(e, info);
+                setup_walker(e, info)?;
             }
         }
-        NodeTag::T_CoerceToDomain => setup_walker(node.as_coerce_to_domain().unwrap().arg, info),
+        NodeTag::T_CoerceToDomain => setup_walker(
+            expect_node_as(node, "CoerceToDomain", Node::as_coerce_to_domain)?.arg,
+            info,
+        )?,
         NodeTag::T_CoerceToDomainValue => {}
         NodeTag::T_MergeSupportFunc => {}
         NodeTag::T_CoalesceExpr => {
-            for e in node.as_coalesce_expr().unwrap().args.iter() {
-                setup_walker(e, info);
+            for e in expect_node_as(node, "CoalesceExpr", Node::as_coalesce_expr)?
+                .args
+                .iter()
+            {
+                setup_walker(e, info)?;
             }
         }
         NodeTag::T_JsonValueExpr => {
-            let j = node.as_json_value_expr().unwrap();
+            let j = expect_node_as(node, "JsonValueExpr", Node::as_json_value_expr)?;
             for e in [j.raw_expr, j.formatted_expr].into_iter().flatten() {
-                setup_walker(e, info);
+                setup_walker(e, info)?;
             }
         }
         NodeTag::T_JsonConstructorExpr => {
-            let c = node.as_json_constructor_expr().unwrap();
+            let c = expect_node_as(node, "JsonConstructorExpr", Node::as_json_constructor_expr)?;
             for arg in &c.args {
-                setup_walker(arg, info);
+                setup_walker(arg, info)?;
             }
             for e in [c.func, c.coercion].into_iter().flatten() {
-                setup_walker(e, info);
+                setup_walker(e, info)?;
             }
         }
-        NodeTag::T_JsonIsPredicate => setup_walker(
-            node.as_json_is_predicate().unwrap().expr.expect("expr"),
-            info,
-        ),
+        NodeTag::T_JsonIsPredicate => {
+            let p = expect_node_as(node, "JsonIsPredicate", Node::as_json_is_predicate)?;
+            let expr = require_field(p.expr, "JsonIsPredicate.expr")?;
+            setup_walker(expr, info)?;
+        }
         NodeTag::T_JsonBehavior => {
-            if let Some(e) = node.as_json_behavior().unwrap().expr {
-                setup_walker(e, info);
+            if let Some(e) = expect_node_as(node, "JsonBehavior", Node::as_json_behavior)?.expr {
+                setup_walker(e, info)?;
             }
         }
         NodeTag::T_JsonExpr => {
-            let j = node.as_json_expr().unwrap();
+            let j = expect_node_as(node, "JsonExpr", Node::as_json_expr)?;
             for e in [j.formatted_expr, j.path_spec, j.on_empty, j.on_error]
                 .into_iter()
                 .flatten()
             {
-                setup_walker(e, info);
+                setup_walker(e, info)?;
             }
             for v in &j.passing_values {
-                setup_walker(v, info);
+                setup_walker(v, info)?;
             }
         }
         // C expr_setup_walker is total: everything without a special arm
@@ -2379,14 +2583,14 @@ fn setup_walker<'mcx>(node: Node<'mcx>, info: &mut SetupInfo<'mcx>) {
             struct Setup<'a, 'mcx>(&'a mut SetupInfo<'mcx>);
             impl<'mcx> ::nodes_core::NodeWalker<'mcx> for Setup<'_, 'mcx> {
                 fn visit(&mut self, child: Node<'mcx>) -> PgResult<bool> {
-                    setup_walker(child, self.0);
+                    setup_walker(child, self.0)?;
                     Ok(false)
                 }
             }
-            ::nodes_core::expression_tree_walker_dyn(node, &mut Setup(info))
-                .expect("infallible visitor: the generic walk cannot error");
+            ::nodes_core::expression_tree_walker_dyn(node, &mut Setup(info))?;
         }
     }
+    Ok(())
 }
 
 // C ExecInitWholeRowVar + ExecEvalWholeRowVar's first-eval split: the
@@ -2433,14 +2637,9 @@ fn init_whole_row<'mcx>(
             .allocate(desc_layout)
             .map_err(|_| mcx.oom(desc_layout.size()))?
             .cast();
-        // SAFETY: fresh exact-layout allocation; the plan mcx outlives every
-        // eval of this step, so the 'static restamp never escapes it.
-        unsafe {
-            p.as_ptr().write(core::mem::transmute::<
-                ::types_tuple::TupleDescData<'mcx>,
-                ::types_tuple::TupleDescData<'static>,
-            >(desc));
-        }
+        // fresh exact-layout allocation; the plan mcx outlives every eval of
+        // this step, so the 'static restamp never escapes it.
+        cell_write(p, erase_tupdesc_lifetime(desc));
         Some(p)
     };
     // C ExecEvalWholeRowVar's RTE lookup (eref column aliases for the RECORD
@@ -2450,16 +2649,16 @@ fn init_whole_row<'mcx>(
     let colnames = sub
         .and_then(|s| s.rtable)
         .and_then(|rt| {
-            // SAFETY: env rtable is the live es_range_table (plan-lived).
-            let rt = unsafe { rt.as_ref() };
+            // env rtable is the live es_range_table (plan-lived).
+            let rt = state_ref(rt);
             usize::try_from(variable.varno)
                 .ok()
                 .and_then(|v| (1..=rt.len()).contains(&v).then(|| rt[v - 1]))
         })
         .and_then(|rte| rte.eref.map(|e| NonNull::from(&e.colnames)));
     let junk = match sub.and_then(|s| s.parent_subplan_tlist) {
-        // SAFETY: env tlist is the parent's plan targetlist (plan-lived).
-        Some(tl) => init_whole_row_junk(mcx, unsafe { tl.as_ref() })?,
+        // env tlist is the parent's plan targetlist (plan-lived).
+        Some(tl) => init_whole_row_junk(mcx, state_ref(tl))?,
         None => None,
     };
     let wr_layout = core::alloc::Layout::new::<WholeRowState>();
@@ -2467,19 +2666,20 @@ fn init_whole_row<'mcx>(
         .allocate(wr_layout)
         .map_err(|_| mcx.oom(wr_layout.size()))?
         .cast();
-    // SAFETY: fresh exact-layout allocation; 'static restamps stay behind the
+    // fresh exact-layout allocation; 'static restamps stay behind the
     // plan-lived state.
-    unsafe {
-        wr.as_ptr().write(WholeRowState {
+    cell_write(
+        wr,
+        WholeRowState {
             tupdesc: desc_ptr,
             first: true,
             slow: false,
             record,
             colnames,
             junk,
-            mcx: core::mem::transmute::<Mcx<'mcx>, Mcx<'static>>(mcx),
-        })
-    };
+            mcx: erase_mcx_lifetime(mcx),
+        },
+    );
 
     let frame_ix = state.frames.len() as u32;
     let frame = FuncFrame::new_in(mcx, FmgrInfo::unresolved(), 0, 0)?;
@@ -2508,11 +2708,19 @@ fn init_whole_row_junk<'mcx>(
     mcx: Mcx<'mcx>,
     tlist: &NodeList<'static>,
 ) -> PgResult<Option<NonNull<crate::steps::WholeRowJunk>>> {
-    let tle = |n: Node<'static>| n.as_target_entry().expect("targetlist holds TargetEntries");
-    if !tlist.iter().any(|n| tle(n).resjunk) {
+    let mut any_junk = false;
+    let mut clean_len = 0usize;
+    for n in tlist.iter() {
+        let t = expect_node_as(n, "TargetEntry", Node::as_target_entry)?;
+        if t.resjunk {
+            any_junk = true;
+        } else {
+            clean_len += 1;
+        }
+    }
+    if !any_junk {
         return Ok(None);
     }
-    let clean_len = tlist.iter().filter(|&n| !tle(n).resjunk).count();
     let mut desc = ::tupdesc::CreateTemplateTupleDesc(mcx, clean_len as i32)?;
     let mut clean_map: PgVec<'mcx, i16> = PgVec::new_in(mcx);
     clean_map
@@ -2520,7 +2728,7 @@ fn init_whole_row_junk<'mcx>(
         .map_err(|_| mcx.oom(clean_len * 2))?;
     let mut resno: i16 = 1;
     for n in tlist.iter() {
-        let t = tle(n);
+        let t = expect_node_as(n, "TargetEntry", Node::as_target_entry)?;
         if t.resjunk {
             continue;
         }
@@ -2550,25 +2758,20 @@ fn init_whole_row_junk<'mcx>(
         .allocate(slot_layout)
         .map_err(|_| mcx.oom(slot_layout.size()))?
         .cast();
-    // SAFETY: fresh exact-layout allocation; plan-mcx slot behind a
-    // plan-lived state, so the 'static restamp never escapes it.
-    let junk = unsafe {
-        slot_ptr.as_ptr().write(slot);
-        crate::steps::WholeRowJunk {
-            clean_map: NonNull::from(::mcx::slice_borrow_in(mcx, &clean_map)?),
-            slot: core::mem::transmute::<
-                NonNull<::types_slot::SlotData<'mcx>>,
-                NonNull<::types_slot::SlotData<'static>>,
-            >(slot_ptr),
-        }
+    // fresh exact-layout allocation; plan-mcx slot behind a plan-lived state,
+    // so the 'static restamp never escapes it.
+    cell_write(slot_ptr, slot);
+    let junk = crate::steps::WholeRowJunk {
+        clean_map: NonNull::from(::mcx::slice_borrow_in(mcx, &clean_map)?),
+        slot: erase_slot_lifetime(slot_ptr),
     };
     let junk_layout = core::alloc::Layout::new::<crate::steps::WholeRowJunk>();
     let junk_ptr: NonNull<crate::steps::WholeRowJunk> = mcx
         .allocate(junk_layout)
         .map_err(|_| mcx.oom(junk_layout.size()))?
         .cast();
-    // SAFETY: fresh exact-layout allocation.
-    unsafe { junk_ptr.as_ptr().write(junk) };
+    // fresh exact-layout allocation.
+    cell_write(junk_ptr, junk);
     Ok(Some(junk_ptr))
 }
 
@@ -2589,7 +2792,7 @@ pub(crate) fn init_expr_rec<'mcx>(
     match node.node_tag() {
         NodeTag::T_Var => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let variable = node.as_var().unwrap();
+                let variable = expect_node_as(node, "Var", Node::as_var)?;
                 if variable.varattno == 0 {
                     return init_whole_row(variable, state, mcx, out, sub);
                 }
@@ -2656,7 +2859,7 @@ pub(crate) fn init_expr_rec<'mcx>(
         }),
         NodeTag::T_Const => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let con = node.as_const().unwrap();
+                let con = expect_node_as(node, "Const", Node::as_const)?;
                 push_step(
                     state,
                     mcx,
@@ -2670,7 +2873,7 @@ pub(crate) fn init_expr_rec<'mcx>(
         }),
         NodeTag::T_Param => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let p = node.as_param().unwrap();
+                let p = expect_node_as(node, "Param", Node::as_param)?;
                 let step = init_param(p, params, out)?;
                 if p.paramkind == ParamKind::PARAM_EXEC {
                     state.param_exec_deps.push(p.paramid as u32);
@@ -2680,7 +2883,7 @@ pub(crate) fn init_expr_rec<'mcx>(
         }),
         NodeTag::T_FuncExpr => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let func = node.as_func_expr().unwrap();
+                let func = expect_node_as(node, "FuncExpr", Node::as_func_expr)?;
                 let step = init_func(
                     node,
                     &func.args,
@@ -2698,7 +2901,7 @@ pub(crate) fn init_expr_rec<'mcx>(
         }),
         NodeTag::T_OpExpr => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let op = node.as_op_expr().unwrap();
+                let op = expect_node_as(node, "OpExpr", Node::as_op_expr)?;
                 let step = init_func(
                     node,
                     &op.args,
@@ -2716,7 +2919,7 @@ pub(crate) fn init_expr_rec<'mcx>(
         }),
         NodeTag::T_DistinctExpr => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let op = node.as_distinct_expr().unwrap();
+                let op = expect_node_as(node, "DistinctExpr", Node::as_distinct_expr)?;
                 let step = init_func(
                     node,
                     &op.args,
@@ -2743,7 +2946,7 @@ pub(crate) fn init_expr_rec<'mcx>(
         }),
         NodeTag::T_NullIfExpr => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let op = node.as_null_if_expr().unwrap();
+                let op = expect_node_as(node, "NullIfExpr", Node::as_null_if_expr)?;
                 let step = init_func(
                     node,
                     &op.args,
@@ -2777,9 +2980,9 @@ pub(crate) fn init_expr_rec<'mcx>(
         NodeTag::T_BooleanTest => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
                 use ::types_nodes::BoolTestType;
-                let bt = node.as_boolean_test().unwrap();
+                let bt = expect_node_as(node, "BooleanTest", Node::as_boolean_test)?;
                 init_expr_rec(
-                    bt.arg.expect("BooleanTest.arg"),
+                    require_field(bt.arg, "BooleanTest.arg")?,
                     state,
                     mcx,
                     out,
@@ -2800,33 +3003,32 @@ pub(crate) fn init_expr_rec<'mcx>(
         }),
         NodeTag::T_Aggref => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let aggref = node.as_aggref().unwrap();
+                let aggref = expect_node_as(node, "Aggref", Node::as_aggref)?;
                 // Invariant tripwire (C twin: execExpr.c:1096 "Aggref found in
                 // non-Agg plan node"): setrefs fixes Aggrefs only in Agg tlists
                 // (setrefs/src/lib.rs:1655), and only
                 // exec_build_agg_projection_info[_subplans] (compile.rs:331/342,
                 // sole caller nodeagg/src/lib.rs:1536) passes Bind::Agg.
                 let Some(Bind::Agg(bind)) = agg else {
-                    panic!(
+                    return Err(internal_error(
                         "Aggref found in non-Agg plan node: setrefs confines Aggrefs to Agg \
                      tlists (setrefs/src/lib.rs:1655) and only nodeagg's projection build \
-                     passes Bind::Agg (compile.rs:331/342); C twin execExpr.c:1096"
-                    );
+                     passes Bind::Agg (compile.rs:331/342); C twin execExpr.c:1096",
+                    ));
                 };
                 let aggno = aggref.aggno;
-                assert!(
-                    aggno >= 0 && (aggno as u32) < bind.naggs,
-                    "Aggref.aggno {aggno} outside the AggState's {} slots (planner must set it)",
-                    bind.naggs
+                if aggno < 0 || (aggno as u32) >= bind.naggs {
+                    return Err(internal_error(format!(
+                        "Aggref.aggno {aggno} outside the AggState's {} slots (planner must set it)",
+                        bind.naggs
+                    )));
+                }
+                // aggno bounds-checked against the bind's array length; the
+                // arrays are allocated once and stable (steps.rs note).
+                let (value, null) = (
+                    cell_at(bind.values, aggno as usize),
+                    cell_at(bind.nulls, aggno as usize),
                 );
-                // SAFETY: aggno bounds-checked against the bind's array length;
-                // the arrays are allocated once and stable (steps.rs note).
-                let (value, null) = unsafe {
-                    (
-                        NonNull::new_unchecked(bind.values.as_ptr().add(aggno as usize)),
-                        NonNull::new_unchecked(bind.nulls.as_ptr().add(aggno as usize)),
-                    )
-                };
                 push_step(state, mcx, Step::AggrefEval { value, null, out })
             }
         }),
@@ -2836,25 +3038,26 @@ pub(crate) fn init_expr_rec<'mcx>(
                 // GroupingFuncs only in Agg tlists (setrefs/src/lib.rs:1720), and
                 // only nodeagg's projection build passes Bind::Agg.
                 let Some(Bind::Agg(bind)) = agg else {
-                    panic!(
+                    return Err(internal_error(
                         "GroupingFunc found in non-Agg plan node: setrefs confines GroupingFuncs \
                      to Agg tlists (setrefs/src/lib.rs:1720) and only nodeagg's projection \
-                     build passes Bind::Agg (compile.rs:331/342); C twin execExpr.c:1110"
-                    );
+                     build passes Bind::Agg (compile.rs:331/342); C twin execExpr.c:1110",
+                    ));
                 };
-                let g = node.as_grouping_func().unwrap();
+                let g = expect_node_as(node, "GroupingFunc", Node::as_grouping_func)?;
                 let cols_src = g.cols.as_slice();
                 let ncols = cols_src.len();
                 let cols = if bind.grouping.is_some() {
-                    assert!(
-                        ncols > 0,
-                        "GroupingFunc.cols unset (setrefs must remap refs)"
-                    );
-                    let layout = core::alloc::Layout::array::<i32>(ncols).unwrap();
+                    if ncols == 0 {
+                        return Err(internal_error(
+                            "GroupingFunc.cols unset (setrefs must remap refs)",
+                        ));
+                    }
+                    let layout = array_layout::<i32>(ncols, "GroupingFunc cols")?;
                     let raw = mcx.allocate(layout).map_err(|_| mcx.oom(layout.size()))?;
                     let p: NonNull<i32> = raw.cast();
-                    // SAFETY: fresh allocation of ncols i32 slots.
-                    unsafe { core::ptr::copy_nonoverlapping(cols_src.as_ptr(), p.as_ptr(), ncols) };
+                    // fresh allocation of ncols i32 slots.
+                    raw_copy(p.as_ptr(), cols_src);
                     p
                 } else {
                     NonNull::dangling()
@@ -2883,10 +3086,7 @@ pub(crate) fn init_expr_rec<'mcx>(
                     Some(Bind::Win(win)) => win,
                     _ => match SUBPLAN_PARENT_WIN.get() {
                         Some((a, p)) => {
-                            // SAFETY: the stash is set only for the duration of the parent window projection's
-                            // SubPlan init (init_subplan_expr), whose wfuncnos slice outlives that call; the
-                            // erased lifetime is the parent's own 'mcx.
-                            let wfuncnos = unsafe { &*(p.as_ptr() as *const [(Node<'mcx>, u32)]) };
+                            let wfuncnos = erase_win_wfuncnos(p);
                             stashed = WinBind { agg: a, wfuncnos };
                             stashed
                         }
@@ -2902,24 +3102,29 @@ pub(crate) fn init_expr_rec<'mcx>(
                     .iter()
                     .find(|(n, _)| n.ptr_eq(node))
                     .map(|&(_, i)| i)
-                    .unwrap_or_else(|| {
-                        panic!("WindowFunc not registered with the WindowAggState (init order bug)")
-                    });
-                assert!(wfuncno < win.agg.naggs);
-                // SAFETY: wfuncno bounds-checked against the bind's array length;
-                // the arrays are allocated once and stable (steps.rs note).
-                let (value, null) = unsafe {
-                    (
-                        NonNull::new_unchecked(win.agg.values.as_ptr().add(wfuncno as usize)),
-                        NonNull::new_unchecked(win.agg.nulls.as_ptr().add(wfuncno as usize)),
-                    )
-                };
+                    .ok_or_else(|| {
+                        internal_error(
+                            "WindowFunc not registered with the WindowAggState (init order bug)",
+                        )
+                    })?;
+                if wfuncno >= win.agg.naggs {
+                    return Err(internal_error(format!(
+                        "WindowFunc wfuncno {wfuncno} outside the WindowAggState's {} slots",
+                        win.agg.naggs
+                    )));
+                }
+                // wfuncno bounds-checked against the bind's array length; the
+                // arrays are allocated once and stable (steps.rs note).
+                let (value, null) = (
+                    cell_at(win.agg.values, wfuncno as usize),
+                    cell_at(win.agg.nulls, wfuncno as usize),
+                );
                 push_step(state, mcx, Step::AggrefEval { value, null, out })
             }
         }),
         NodeTag::T_MinMaxExpr => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let mm = node.as_min_max_expr().unwrap();
+                let mm = expect_node_as(node, "MinMaxExpr", Node::as_min_max_expr)?;
                 let step = init_minmax(node, mm, state, mcx, out, agg, params, sub)?;
                 push_step(state, mcx, step)
             }
@@ -2930,13 +3135,13 @@ pub(crate) fn init_expr_rec<'mcx>(
         NodeTag::T_SQLValueFunction => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
                 use ::types_nodes::primnodes::SQLValueFunctionOp;
-                let svf = node.as_sql_value_function().unwrap();
+                let svf = expect_node_as(node, "SQLValueFunction", Node::as_sql_value_function)?;
                 let size = if (svf.op as u32) >= SQLValueFunctionOp::SVFOP_CURRENT_ROLE as u32 {
                     core::mem::size_of::<types_tuple::NameData>()
                 } else {
                     12
                 };
-                let layout = core::alloc::Layout::from_size_align(size, 8).expect("svf layout");
+                let layout = sized_layout(size, 8, "SQLValueFunction scratch")?;
                 let scratch = mcx
                     .allocate(layout)
                     .map_err(|_| mcx.oom(layout.size()))?
@@ -2957,11 +3162,13 @@ pub(crate) fn init_expr_rec<'mcx>(
             {
                 // C ExecInitExprRec: must be under a CMD_MERGE ModifyTableState.
                 if !state.allow_merge_support {
-                    panic!("MergeSupportFunc found in non-merge plan node");
+                    return Err(internal_error(
+                        "MergeSupportFunc found in non-merge plan node",
+                    ));
                 }
                 let cell = merge_action_cell(state, mcx)?;
                 // 10-byte text image ("INSERT"/"UPDATE"/"DELETE"), 8-aligned.
-                let layout = core::alloc::Layout::from_size_align(12, 8).expect("msf layout");
+                let layout = sized_layout(12, 8, "MergeSupportFunc scratch")?;
                 let scratch = mcx
                     .allocate(layout)
                     .map_err(|_| mcx.oom(layout.size()))?
@@ -2982,7 +3189,7 @@ pub(crate) fn init_expr_rec<'mcx>(
         }),
         NodeTag::T_SubPlan => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let sp = node.as_sub_plan().unwrap();
+                let sp = expect_node_as(node, "SubPlan", Node::as_sub_plan)?;
                 // C ExecInitExprRec T_SubPlan: a MULTIEXPR SubPlan was already
                 // executed by the expression's setup steps; in-tree it is only a
                 // dummy NULL::record in case the tlist element is assigned.
@@ -3026,9 +3233,9 @@ pub(crate) fn init_expr_rec<'mcx>(
         NodeTag::T_NullTest => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
                 use ::types_nodes::primnodes::NullTestType;
-                let nt = node.as_null_test().unwrap();
+                let nt = expect_node_as(node, "NullTest", Node::as_null_test)?;
                 init_expr_rec(
-                    nt.arg.expect("NullTest.arg"),
+                    require_field(nt.arg, "NullTest.arg")?,
                     state,
                     mcx,
                     out,
@@ -3069,7 +3276,7 @@ pub(crate) fn init_expr_rec<'mcx>(
         NodeTag::T_RelabelType => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
                 init_expr_rec(
-                    node.as_relabel_type().unwrap().arg,
+                    expect_node_as(node, "RelabelType", Node::as_relabel_type)?.arg,
                     state,
                     mcx,
                     out,
@@ -3081,7 +3288,7 @@ pub(crate) fn init_expr_rec<'mcx>(
         }),
         NodeTag::T_FieldSelect => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let f = node.as_field_select().unwrap();
+                let f = expect_node_as(node, "FieldSelect", Node::as_field_select)?;
                 init_expr_rec(f.arg, state, mcx, out, agg, params, sub)?;
                 let frame_ix = state.frames.len() as u32;
                 let frame = FuncFrame::new_in(mcx, FmgrInfo::unresolved(), 0, 0)?;
@@ -3109,9 +3316,10 @@ pub(crate) fn init_expr_rec<'mcx>(
         }),
         NodeTag::T_NextValueExpr => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let nve = node
-                    .as_variant::<::types_nodes::primnodes::NextValueExpr>()
-                    .unwrap();
+                let nve = expect_node_variant::<::types_nodes::primnodes::NextValueExpr>(
+                    node,
+                    "NextValueExpr",
+                )?;
                 push_step(
                     state,
                     mcx,
@@ -3125,7 +3333,7 @@ pub(crate) fn init_expr_rec<'mcx>(
         }),
         NodeTag::T_ReturningExpr => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let rexpr = node.as_returning_expr().unwrap();
+                let rexpr = expect_node_as(node, "ReturningExpr", Node::as_returning_expr)?;
                 let nullflag = if rexpr.retold {
                     crate::steps::EEO_FLAG_OLD_IS_NULL
                 } else {
@@ -3167,14 +3375,15 @@ pub(crate) fn init_expr_rec<'mcx>(
         }),
         NodeTag::T_ScalarArrayOpExpr => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let saop = node.as_scalar_array_op_expr().unwrap();
+                let saop =
+                    expect_node_as(node, "ScalarArrayOpExpr", Node::as_scalar_array_op_expr)?;
                 let step = init_scalar_array_op(node, saop, state, mcx, out, agg, params, sub)?;
                 push_step(state, mcx, step)
             }
         }),
         NodeTag::T_ArrayExpr => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let arr = node.as_array_expr().unwrap();
+                let arr = expect_node_as(node, "ArrayExpr", Node::as_array_expr)?;
                 if arr.multidims {
                     init_array_expr_multidim(node, state, mcx, out, agg, params, sub)
                 } else {
@@ -3188,16 +3397,16 @@ pub(crate) fn init_expr_rec<'mcx>(
         }),
         NodeTag::T_RowExpr => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let r = node.as_row_expr().unwrap();
+                let r = expect_node_as(node, "RowExpr", Node::as_row_expr)?;
                 let step = init_row_expr(r, state, mcx, out, agg, params, sub)?;
                 push_step(state, mcx, step)
             }
         }),
         NodeTag::T_JsonValueExpr => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let j = node.as_json_value_expr().unwrap();
+                let j = expect_node_as(node, "JsonValueExpr", Node::as_json_value_expr)?;
                 init_expr_rec(
-                    j.raw_expr.expect("raw_expr"),
+                    require_field(j.raw_expr, "JsonValueExpr.raw_expr")?,
                     state,
                     mcx,
                     out,
@@ -3206,7 +3415,7 @@ pub(crate) fn init_expr_rec<'mcx>(
                     sub,
                 )?;
                 init_expr_rec(
-                    j.formatted_expr.expect("formatted_expr"),
+                    require_field(j.formatted_expr, "JsonValueExpr.formatted_expr")?,
                     state,
                     mcx,
                     out,
@@ -3223,8 +3432,8 @@ pub(crate) fn init_expr_rec<'mcx>(
         }),
         NodeTag::T_JsonIsPredicate => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let p = node.as_json_is_predicate().unwrap();
-                let arg = p.expr.expect("expr");
+                let p = expect_node_as(node, "JsonIsPredicate", Node::as_json_is_predicate)?;
+                let arg = require_field(p.expr, "JsonIsPredicate.expr")?;
                 init_expr_rec(arg, state, mcx, out, agg, params, sub)?;
                 let frame_ix = state.frames.len() as u32;
                 let frame = FuncFrame::new_in(mcx, FmgrInfo::unresolved(), 0, 0)?;
@@ -3248,11 +3457,11 @@ pub(crate) fn init_expr_rec<'mcx>(
         }),
         NodeTag::T_JsonExpr => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let je = node.as_json_expr().unwrap();
+                let je = expect_node_as(node, "JsonExpr", Node::as_json_expr)?;
                 // JSON_TABLE docexpr: tfuncFetchRows only wants formatted_expr.
                 if je.op == ::types_nodes::primnodes::JsonExprOp::JSON_TABLE_OP {
                     init_expr_rec(
-                        je.formatted_expr.expect("JsonExpr.formatted_expr"),
+                        require_field(je.formatted_expr, "JsonExpr.formatted_expr")?,
                         state,
                         mcx,
                         out,
@@ -3298,7 +3507,7 @@ pub(crate) fn init_expr_rec<'mcx>(
         // Each arg evaluates into the result slot; a non-null short-circuits.
         NodeTag::T_CoalesceExpr => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let co = node.as_coalesce_expr().unwrap();
+                let co = expect_node_as(node, "CoalesceExpr", Node::as_coalesce_expr)?;
                 debug_assert!(!co.args.is_nil());
                 let mut adjust_jumps: PgVec<'_, usize> = PgVec::new_in(mcx);
                 for e in co.args.iter() {
@@ -3391,13 +3600,14 @@ fn init_scalar_array_op<'mcx>(
 
     let frame_ix = state.frames.len() as u32;
     if let Some(con) = scalararg.as_const() {
-        // SAFETY: slot 0 of the frame's freshly allocated fcinfo image.
-        unsafe {
-            frame.arg_slot(0).write(::datum::NullableDatum {
+        // slot 0 of the frame's freshly allocated fcinfo image.
+        cell_write(
+            frame.arg_slot(0),
+            ::datum::NullableDatum {
                 value: con.constvalue,
                 isnull: con.constisnull,
-            })
-        };
+            },
+        );
     }
     let call = FuncCall {
         fcinfo: frame.fcinfo,
@@ -3412,8 +3622,8 @@ fn init_scalar_array_op<'mcx>(
     state.frames.push(frame);
 
     if scalararg.as_const().is_none() {
-        // SAFETY: arg 0 of the image `call.fcinfo` points at.
-        let arg_out = OutRef(unsafe { crate::steps::arg_slot_of(call.fcinfo, 0) });
+        // arg 0 of the image `call.fcinfo` points at.
+        let arg_out = OutRef(call.arg_slot(0));
         init_expr_rec(scalararg, state, mcx, arg_out, agg, params, sub)?;
     }
     init_expr_rec(arrayarg, state, mcx, out, agg, params, sub)?;
@@ -3489,8 +3699,7 @@ fn init_array_expr<'mcx>(
     let nelems = arr.elements.len();
     let (elmlen, elmbyval, elmalign) = lsyscache::get_typlenbyvalalign(arr.element_typeid)?;
 
-    let layout = core::alloc::Layout::array::<::datum::NullableDatum>(nelems.max(1))
-        .expect("elem scratch layout");
+    let layout = array_layout::<::datum::NullableDatum>(nelems.max(1), "elem scratch")?;
     let elems: NonNull<::datum::NullableDatum> = mcx
         .allocate(layout)
         .map_err(|_| mcx.oom(layout.size()))?
@@ -3506,8 +3715,8 @@ fn init_array_expr<'mcx>(
     state.frames.push(frame);
 
     for (i, e) in arr.elements.iter().enumerate() {
-        // SAFETY: i < nelems slots of the fresh scratch allocation.
-        let slot = unsafe { NonNull::new_unchecked(elems.as_ptr().add(i)) };
+        // i < nelems slots of the fresh scratch allocation.
+        let slot = cell_at(elems, i);
         init_expr_rec(e, state, mcx, OutRef(slot), agg, params, sub)?;
     }
 
@@ -3533,7 +3742,7 @@ fn init_array_expr_multidim<'mcx>(
     params: ParamBind<'mcx>,
     sub: Option<SubplanCompileEnv>,
 ) -> PgResult<()> {
-    let a = node.as_array_expr().unwrap();
+    let a = expect_node_as(node, "ArrayExpr", Node::as_array_expr)?;
     let nelems = a.elements.len();
     let (elemlength, elembyval, elemalign) = lsyscache::get_typlenbyvalalign(a.element_typeid)
         .map(|(l, b, al)| (l as i32, b, al as u8))?;
@@ -3543,8 +3752,8 @@ fn init_array_expr_multidim<'mcx>(
     let scratch_nulls: NonNull<bool> = alloc_array(mcx, nelems)?;
 
     for (i, e) in a.elements.iter().enumerate() {
-        // SAFETY: i < nelems freshly allocated slots.
-        let arg_out = OutRef(unsafe { NonNull::new_unchecked(elemvalues.as_ptr().add(i)) });
+        // i < nelems freshly allocated slots.
+        let arg_out = OutRef(cell_at(elemvalues, i));
         init_expr_rec(e, state, mcx, arg_out, agg, params, sub)?;
     }
 
@@ -3567,10 +3776,10 @@ fn init_array_expr_multidim<'mcx>(
 
 fn alloc_array<'mcx, T>(mcx: Mcx<'mcx>, n: usize) -> PgResult<NonNull<T>> {
     const { assert!(!core::mem::needs_drop::<T>()) };
-    let layout = core::alloc::Layout::array::<T>(n.max(1)).expect("array layout");
+    let layout = array_layout::<T>(n.max(1), "array scratch")?;
     let raw = mcx.allocate(layout).map_err(|_| mcx.oom(layout.size()))?;
-    // SAFETY: fresh allocation; zero-init keeps padding deterministic.
-    unsafe { core::ptr::write_bytes(raw.as_ptr().cast::<u8>(), 0, layout.size()) };
+    // fresh allocation; zero-init keeps padding deterministic.
+    zero_bytes(raw.as_ptr().cast::<u8>(), layout.size());
     Ok(raw.cast())
 }
 
@@ -3578,7 +3787,7 @@ fn alloc_array<'mcx, T>(mcx: Mcx<'mcx>, n: usize) -> PgResult<NonNull<T>> {
 // payloads; they live for the ExprState's life and are never dropped, matching
 // C's fn_extra arg_type_cache. No zero-init needed: callers write before read.
 fn alloc_array_nodrop_exempt<'mcx, T>(mcx: Mcx<'mcx>, n: usize) -> PgResult<NonNull<T>> {
-    let layout = core::alloc::Layout::array::<T>(n.max(1)).expect("scratch layout");
+    let layout = array_layout::<T>(n.max(1), "scratch")?;
     Ok(mcx
         .allocate(layout)
         .map_err(|_| mcx.oom(layout.size()))?
@@ -3590,8 +3799,8 @@ fn alloc_state<'mcx, T>(mcx: Mcx<'mcx>, v: T) -> PgResult<NonNull<T>> {
     let layout = core::alloc::Layout::new::<T>();
     let raw = mcx.allocate(layout).map_err(|_| mcx.oom(layout.size()))?;
     let p: NonNull<T> = raw.cast();
-    // SAFETY: fresh allocation of the exact layout.
-    unsafe { p.write(v) };
+    // fresh allocation of the exact layout.
+    cell_write(p, v);
     Ok(p)
 }
 
@@ -3604,47 +3813,46 @@ fn register_alloc_state<'mcx, T>(
 where
     T: HasResMcx,
 {
-    // SAFETY: stp is a live compile-allocated state; the field pointer stays
-    // valid for 'mcx.
-    let slot = unsafe { NonNull::new_unchecked(T::resmcx_ptr(stp.as_ptr())) };
+    // stp is a live compile-allocated state; the field pointer stays valid
+    // for 'mcx.
+    let slot = T::resmcx_ptr(stp);
     let _ = mcx;
     state.alloc_mcx_slots.push(slot);
     Ok(())
 }
 
 trait HasResMcx {
-    /// # Safety
-    /// `p` points at a live value.
-    unsafe fn resmcx_ptr(p: *mut Self) -> *mut crate::arrayops::ResMcx;
+    /// Pointer to the state's `resmcx` field (live compile-allocated state).
+    fn resmcx_ptr(p: NonNull<Self>) -> NonNull<crate::arrayops::ResMcx>;
 }
 impl HasResMcx for crate::arrayops::ArrayExprState {
-    unsafe fn resmcx_ptr(p: *mut Self) -> *mut crate::arrayops::ResMcx {
-        unsafe { core::ptr::addr_of_mut!((*p).resmcx) }
+    fn resmcx_ptr(p: NonNull<Self>) -> NonNull<crate::arrayops::ResMcx> {
+        NonNull::from(&mut state_mut(p).resmcx)
     }
 }
 impl HasResMcx for crate::arrayops::SbsRefState {
-    unsafe fn resmcx_ptr(p: *mut Self) -> *mut crate::arrayops::ResMcx {
-        unsafe { core::ptr::addr_of_mut!((*p).resmcx) }
+    fn resmcx_ptr(p: NonNull<Self>) -> NonNull<crate::arrayops::ResMcx> {
+        NonNull::from(&mut state_mut(p).resmcx)
     }
 }
 impl HasResMcx for crate::xmlops::XmlExprState {
-    unsafe fn resmcx_ptr(p: *mut Self) -> *mut crate::arrayops::ResMcx {
-        unsafe { core::ptr::addr_of_mut!((*p).resmcx) }
+    fn resmcx_ptr(p: NonNull<Self>) -> NonNull<crate::arrayops::ResMcx> {
+        NonNull::from(&mut state_mut(p).resmcx)
     }
 }
 impl HasResMcx for crate::arrayops::ArrayCoerceState {
-    unsafe fn resmcx_ptr(p: *mut Self) -> *mut crate::arrayops::ResMcx {
-        unsafe { core::ptr::addr_of_mut!((*p).resmcx) }
+    fn resmcx_ptr(p: NonNull<Self>) -> NonNull<crate::arrayops::ResMcx> {
+        NonNull::from(&mut state_mut(p).resmcx)
     }
 }
 impl HasResMcx for crate::jsonbsubs::JsonbSbsState {
-    unsafe fn resmcx_ptr(p: *mut Self) -> *mut crate::arrayops::ResMcx {
-        unsafe { core::ptr::addr_of_mut!((*p).resmcx) }
+    fn resmcx_ptr(p: NonNull<Self>) -> NonNull<crate::arrayops::ResMcx> {
+        NonNull::from(&mut state_mut(p).resmcx)
     }
 }
 impl HasResMcx for crate::hstoresubs::HstoreSbsState {
-    unsafe fn resmcx_ptr(p: *mut Self) -> *mut crate::arrayops::ResMcx {
-        unsafe { core::ptr::addr_of_mut!((*p).resmcx) }
+    fn resmcx_ptr(p: NonNull<Self>) -> NonNull<crate::arrayops::ResMcx> {
+        NonNull::from(&mut state_mut(p).resmcx)
     }
 }
 
@@ -3659,19 +3867,19 @@ fn init_xml_expr<'mcx>(
     params: ParamBind<'mcx>,
     sub: Option<SubplanCompileEnv>,
 ) -> PgResult<()> {
-    let x = node.as_xml_expr().unwrap();
+    let x = expect_node_as(node, "XmlExpr", Node::as_xml_expr)?;
     let n_named = x.named_args.len();
     let n_args = x.args.len();
     let named_slots: NonNull<::datum::NullableDatum> = alloc_array(mcx, n_named)?;
     let arg_slots: NonNull<::datum::NullableDatum> = alloc_array(mcx, n_args)?;
     for (i, arg) in x.named_args.iter().enumerate() {
-        // SAFETY: i < n_named of the fresh slot array.
-        let arg_out = OutRef(unsafe { NonNull::new_unchecked(named_slots.as_ptr().add(i)) });
+        // i < n_named of the fresh slot array.
+        let arg_out = OutRef(cell_at(named_slots, i));
         init_expr_rec(arg, state, mcx, arg_out, agg, params, sub)?;
     }
     for (i, arg) in x.args.iter().enumerate() {
-        // SAFETY: i < n_args of the fresh slot array.
-        let arg_out = OutRef(unsafe { NonNull::new_unchecked(arg_slots.as_ptr().add(i)) });
+        // i < n_args of the fresh slot array.
+        let arg_out = OutRef(cell_at(arg_slots, i));
         init_expr_rec(arg, state, mcx, arg_out, agg, params, sub)?;
     }
     let st = crate::xmlops::XmlExprState {
@@ -3699,7 +3907,7 @@ fn init_subscripting_ref<'mcx>(
     sub: Option<SubplanCompileEnv>,
 ) -> PgResult<()> {
     use crate::arrayops::MAXDIM;
-    let sbsref = node.as_subscripting_ref().unwrap();
+    let sbsref = expect_node_as(node, "SubscriptingRef", Node::as_subscripting_ref)?;
     const F_JSONB_SUBSCRIPT_HANDLER: Oid = 6098;
     const F_ARRAY_SUBSCRIPT_HANDLER: Oid = 6179;
     const F_RAW_ARRAY_SUBSCRIPT_HANDLER: Oid = 6180;
@@ -3792,7 +4000,7 @@ fn init_subscripting_ref<'mcx>(
 
     // Container value evaluates into `out` (overwritten by the final step).
     init_expr_rec(
-        sbsref.refexpr.expect("SubscriptingRef.refexpr"),
+        require_field(sbsref.refexpr, "SubscriptingRef.refexpr")?,
         state,
         mcx,
         out,
@@ -3816,33 +4024,35 @@ fn init_subscripting_ref<'mcx>(
     }
 
     for (i, e) in sbsref.refupperindexpr.iter().enumerate() {
-        // SAFETY: compile-owned state; i < MAXDIM.
-        let stref = unsafe { &mut *stp.as_ptr() };
+        // compile-owned state; i < MAXDIM.
         match e {
             None => {
+                let stref = state_mut(stp);
                 stref.upperprovided[i] = false;
                 stref.upperindex[i].isnull = true;
             }
             Some(e) => {
-                stref.upperprovided[i] = true;
-                let slot = unsafe {
-                    NonNull::new_unchecked(core::ptr::addr_of_mut!((*stp.as_ptr()).upperindex[i]))
+                let slot = {
+                    let stref = state_mut(stp);
+                    stref.upperprovided[i] = true;
+                    NonNull::from(&mut stref.upperindex[i])
                 };
                 init_expr_rec(e, state, mcx, OutRef(slot), agg, params, sub)?;
             }
         }
     }
     for (i, e) in sbsref.reflowerindexpr.iter().enumerate() {
-        let stref = unsafe { &mut *stp.as_ptr() };
         match e {
             None => {
+                let stref = state_mut(stp);
                 stref.lowerprovided[i] = false;
                 stref.lowerindex[i].isnull = true;
             }
             Some(e) => {
-                stref.lowerprovided[i] = true;
-                let slot = unsafe {
-                    NonNull::new_unchecked(core::ptr::addr_of_mut!((*stp.as_ptr()).lowerindex[i]))
+                let slot = {
+                    let stref = state_mut(stp);
+                    stref.lowerprovided[i] = true;
+                    NonNull::from(&mut stref.lowerindex[i])
                 };
                 init_expr_rec(e, state, mcx, OutRef(slot), agg, params, sub)?;
             }
@@ -3861,16 +4071,18 @@ fn init_subscripting_ref<'mcx>(
     )?;
 
     if is_assignment {
-        let assgn = sbsref.refassgnexpr.unwrap();
-        if assgn_needs_old(assgn) {
+        let Some(assgn) = sbsref.refassgnexpr else {
+            return Err(internal_error(
+                "SubscriptingRef assignment is missing refassgnexpr",
+            ));
+        };
+        if assgn_needs_old(assgn)? {
             push_step(state, mcx, Step::SbsrefOld { state: stp, out })?;
         }
-        let replace_slot =
-            unsafe { NonNull::new_unchecked(core::ptr::addr_of_mut!((*stp.as_ptr()).replace)) };
+        let replace_slot = NonNull::from(&mut state_mut(stp).replace);
         // SBSREF_OLD puts the extracted value into `prev`; pass it down via
         // the CaseTestExpr mechanism (C innermost_caseval).
-        let prev_slot =
-            unsafe { NonNull::new_unchecked(core::ptr::addr_of_mut!((*stp.as_ptr()).prev)) };
+        let prev_slot = NonNull::from(&mut state_mut(stp).prev);
         let save_innermost = state.innermost_case;
         state.innermost_case = Some(prev_slot);
         init_expr_rec(assgn, state, mcx, OutRef(replace_slot), agg, params, sub)?;
@@ -3920,7 +4132,7 @@ fn init_jsonb_subscripting_ref<'mcx>(
     params: ParamBind<'mcx>,
     sub: Option<SubplanCompileEnv>,
 ) -> PgResult<()> {
-    let sbsref = node.as_subscripting_ref().unwrap();
+    let sbsref = expect_node_as(node, "SubscriptingRef", Node::as_subscripting_ref)?;
     let is_assignment = sbsref.refassgnexpr.is_some();
     let nupper = sbsref.refupperindexpr.len();
     assert!(
@@ -3947,7 +4159,7 @@ fn init_jsonb_subscripting_ref<'mcx>(
     register_alloc_state(state, mcx, stp)?;
 
     init_expr_rec(
-        sbsref.refexpr.expect("SubscriptingRef.refexpr"),
+        require_field(sbsref.refexpr, "SubscriptingRef.refexpr")?,
         state,
         mcx,
         out,
@@ -3973,9 +4185,9 @@ fn init_jsonb_subscripting_ref<'mcx>(
     for (i, e) in sbsref.refupperindexpr.iter().enumerate() {
         match e {
             Some(e) => {
-                // SAFETY: i < nupper slots of the fresh allocations.
-                unsafe { index_oids.as_ptr().add(i).write(expr_type(e)) };
-                let slot = unsafe { NonNull::new_unchecked(upperindex.as_ptr().add(i)) };
+                // i < nupper slots of the fresh allocations.
+                cell_write(cell_at(index_oids, i), expr_type(e));
+                let slot = cell_at(upperindex, i);
                 init_expr_rec(e, state, mcx, OutRef(slot), agg, params, sub)?;
             }
             None => unreachable!("jsonb subscripts are never omitted"),
@@ -3994,16 +4206,18 @@ fn init_jsonb_subscripting_ref<'mcx>(
     )?;
 
     if is_assignment {
-        let assgn = sbsref.refassgnexpr.unwrap();
-        if assgn_needs_old(assgn) {
+        let Some(assgn) = sbsref.refassgnexpr else {
+            return Err(internal_error(
+                "SubscriptingRef assignment is missing refassgnexpr",
+            ));
+        };
+        if assgn_needs_old(assgn)? {
             push_step(state, mcx, Step::JsonbSbsrefOld { state: stp, out })?;
         }
-        let replace_slot =
-            unsafe { NonNull::new_unchecked(core::ptr::addr_of_mut!((*stp.as_ptr()).replace)) };
+        let replace_slot = NonNull::from(&mut state_mut(stp).replace);
         // SBSREF_OLD puts the extracted value into `prev`; pass it down via
         // the CaseTestExpr mechanism (C innermost_caseval).
-        let prev_slot =
-            unsafe { NonNull::new_unchecked(core::ptr::addr_of_mut!((*stp.as_ptr()).prev)) };
+        let prev_slot = NonNull::from(&mut state_mut(stp).prev);
         let save_innermost = state.innermost_case;
         state.innermost_case = Some(prev_slot);
         init_expr_rec(assgn, state, mcx, OutRef(replace_slot), agg, params, sub)?;
@@ -4037,7 +4251,7 @@ fn init_hstore_subscripting_ref<'mcx>(
     params: ParamBind<'mcx>,
     sub: Option<SubplanCompileEnv>,
 ) -> PgResult<()> {
-    let sbsref = node.as_subscripting_ref().unwrap();
+    let sbsref = expect_node_as(node, "SubscriptingRef", Node::as_subscripting_ref)?;
     let is_assignment = sbsref.refassgnexpr.is_some();
     assert!(
         sbsref.refupperindexpr.len() == 1,
@@ -4058,7 +4272,7 @@ fn init_hstore_subscripting_ref<'mcx>(
     register_alloc_state(state, mcx, stp)?;
 
     init_expr_rec(
-        sbsref.refexpr.expect("SubscriptingRef.refexpr"),
+        require_field(sbsref.refexpr, "SubscriptingRef.refexpr")?,
         state,
         mcx,
         out,
@@ -4085,15 +4299,18 @@ fn init_hstore_subscripting_ref<'mcx>(
         .refupperindexpr
         .iter()
         .next()
-        .unwrap()
-        .expect("hstore subscript present");
-    let sub_slot =
-        unsafe { NonNull::new_unchecked(core::ptr::addr_of_mut!((*stp.as_ptr()).subscript)) };
+        .ok_or_else(|| internal_error("hstore subscript list is empty"))?
+        .ok_or_else(|| internal_error("hstore subscript present"))?;
+    let sub_slot = NonNull::from(&mut state_mut(stp).subscript);
     init_expr_rec(e, state, mcx, OutRef(sub_slot), agg, params, sub)?;
 
     if is_assignment {
-        let assgn = sbsref.refassgnexpr.unwrap();
-        if assgn_needs_old(assgn) {
+        let Some(assgn) = sbsref.refassgnexpr else {
+            return Err(internal_error(
+                "SubscriptingRef assignment is missing refassgnexpr",
+            ));
+        };
+        if assgn_needs_old(assgn)? {
             // hstore has no sbs_fetch_old (hstore_subs.c leaves it NULL); C's
             // ExecInitSubscriptingRef ereports exactly this.
             let tn = ::format_type::format_type_be(sbsref.refcontainertype)?;
@@ -4102,8 +4319,7 @@ fn init_hstore_subscripting_ref<'mcx>(
                     .with_sqlstate(ERRCODE_FEATURE_NOT_SUPPORTED),
             ));
         }
-        let replace_slot =
-            unsafe { NonNull::new_unchecked(core::ptr::addr_of_mut!((*stp.as_ptr()).replace)) };
+        let replace_slot = NonNull::from(&mut state_mut(stp).replace);
         init_expr_rec(assgn, state, mcx, OutRef(replace_slot), agg, params, sub)?;
         push_step(state, mcx, Step::HstoreSbsrefAssign { state: stp, out })?;
     } else {
@@ -4125,19 +4341,25 @@ fn init_hstore_subscripting_ref<'mcx>(
 
 // isAssignmentIndirectionExpr: does the replacement value reference the old
 // element (CaseTestExpr under FieldStore/SubscriptingRef)?
-fn assgn_needs_old(expr: Node<'_>) -> bool {
+fn assgn_needs_old(expr: Node<'_>) -> PgResult<bool> {
     match expr.node_tag() {
-        NodeTag::T_FieldStore => {
-            expr.as_field_store().unwrap().arg.node_tag() == NodeTag::T_CaseTestExpr
-        }
+        NodeTag::T_FieldStore => Ok(expect_node_as(expr, "FieldStore", Node::as_field_store)?
+            .arg
+            .node_tag()
+            == NodeTag::T_CaseTestExpr),
         NodeTag::T_SubscriptingRef => {
-            let sr = expr.as_subscripting_ref().unwrap();
-            sr.refexpr
-                .is_some_and(|e| e.node_tag() == NodeTag::T_CaseTestExpr)
+            let sr = expect_node_as(expr, "SubscriptingRef", Node::as_subscripting_ref)?;
+            Ok(sr
+                .refexpr
+                .is_some_and(|e| e.node_tag() == NodeTag::T_CaseTestExpr))
         }
-        NodeTag::T_CoerceToDomain => assgn_needs_old(expr.as_coerce_to_domain().unwrap().arg),
-        NodeTag::T_RelabelType => assgn_needs_old(expr.as_relabel_type().unwrap().arg),
-        _ => false,
+        NodeTag::T_CoerceToDomain => {
+            assgn_needs_old(expect_node_as(expr, "CoerceToDomain", Node::as_coerce_to_domain)?.arg)
+        }
+        NodeTag::T_RelabelType => {
+            assgn_needs_old(expect_node_as(expr, "RelabelType", Node::as_relabel_type)?.arg)
+        }
+        _ => Ok(false),
     }
 }
 
@@ -4153,7 +4375,7 @@ fn init_field_store<'mcx>(
     params: ParamBind<'mcx>,
     sub: Option<SubplanCompileEnv>,
 ) -> PgResult<()> {
-    let fstore = node.as_field_store().unwrap();
+    let fstore = expect_node_as(node, "FieldStore", Node::as_field_store)?;
     let desc = ::typcache::lookup_rowtype_tupdesc_copy(mcx, fstore.resulttype, -1)?;
     let ncolumns = desc.natts;
     let columns: NonNull<::datum::NullableDatum> = alloc_array(mcx, ncolumns as usize)?;
@@ -4196,8 +4418,8 @@ fn init_field_store<'mcx>(
         // The old field value passes down via the CaseTestExpr mechanism
         // (C innermost_caseval); the column slot doubles as caseval source
         // and result address, safe because DEFORM/FORM evaluate arg first.
-        // SAFETY: 1 <= fieldnum <= ncolumns slots of the fresh allocation.
-        let slot = unsafe { NonNull::new_unchecked(columns.as_ptr().add((fieldnum - 1) as usize)) };
+        // 1 <= fieldnum <= ncolumns slots of the fresh allocation.
+        let slot = cell_at(columns, (fieldnum - 1) as usize);
         let save_innermost = state.innermost_case;
         state.innermost_case = Some(slot);
         init_expr_rec(e, state, mcx, OutRef(slot), agg, params, sub)?;
@@ -4232,7 +4454,7 @@ fn init_row_compare<'mcx>(
     sub: Option<SubplanCompileEnv>,
 ) -> PgResult<()> {
     const BTORDER_PROC: i16 = 1;
-    let rc = node.as_row_compare_expr().unwrap();
+    let rc = expect_node_as(node, "RowCompareExpr", Node::as_row_compare_expr)?;
     let nopers = rc.opnos.len();
     assert_eq!(rc.largs.len(), nopers);
     assert_eq!(rc.rargs.len(), nopers);
@@ -4270,12 +4492,10 @@ fn init_row_compare<'mcx>(
             .map_err(|_| mcx.oom(core::mem::size_of::<FuncFrame<'_>>()))?;
         state.frames.push(frame);
         // SAFETY: args 0/1 of the frame's fresh 2-arg fcinfo image.
-        let (l_out, r_out) = unsafe {
-            (
-                OutRef(crate::steps::arg_slot_of(call.fcinfo, 0)),
-                OutRef(crate::steps::arg_slot_of(call.fcinfo, 1)),
-            )
-        };
+        let (l_out, r_out) = (
+            OutRef(crate::steps::arg_slot(call.fcinfo, 0)),
+            OutRef(crate::steps::arg_slot(call.fcinfo, 1)),
+        );
         init_expr_rec(rc.largs.nth(i), state, mcx, l_out, agg, params, sub)?;
         init_expr_rec(rc.rargs.nth(i), state, mcx, r_out, agg, params, sub)?;
         adjust_jumps.push(state.steps.len());
@@ -4346,7 +4566,7 @@ fn init_row_expr<'mcx>(
                 .colnames
                 .nth(i)
                 .as_string()
-                .expect("RowExpr colnames are String nodes")
+                .ok_or_else(|| internal_error("RowExpr colname is not a String node"))?
                 .sval;
             ::tupdesc::TupleDescInitEntry(
                 &mut desc,
@@ -4379,8 +4599,7 @@ fn init_row_expr<'mcx>(
         desc
     };
 
-    let layout = core::alloc::Layout::array::<::datum::NullableDatum>(nelems.max(1))
-        .expect("elem scratch layout");
+    let layout = array_layout::<::datum::NullableDatum>(nelems.max(1), "row elem scratch")?;
     let elems: NonNull<::datum::NullableDatum> = mcx
         .allocate(layout)
         .map_err(|_| mcx.oom(layout.size()))?
@@ -4388,13 +4607,14 @@ fn init_row_expr<'mcx>(
     // Dropped-column and extra-column slots are never written by a step;
     // preset every slot to NULL (C memsets elemnulls true, execExpr.c:2013).
     for i in 0..nelems.max(1) {
-        // SAFETY: i < nelems.max(1) slots of the fresh scratch allocation.
-        unsafe {
-            elems.as_ptr().add(i).write(::datum::NullableDatum {
+        // i < nelems.max(1) slots of the fresh scratch allocation.
+        cell_write(
+            cell_at(elems, i),
+            ::datum::NullableDatum {
                 value: ::datum::Datum::null(),
                 isnull: true,
-            });
-        }
+            },
+        );
     }
 
     // An argless frame whose armed fcinfo supplies the per-eval result mcx.
@@ -4427,8 +4647,8 @@ fn init_row_expr<'mcx>(
                 .with_sqlstate(::types_error::ERRCODE_DATATYPE_MISMATCH),
             ));
         }
-        // SAFETY: i < nelems slots of the fresh scratch allocation.
-        let slot = unsafe { NonNull::new_unchecked(elems.as_ptr().add(i)) };
+        // i < nelems slots of the fresh scratch allocation.
+        let slot = cell_at(elems, i);
         init_expr_rec(e, state, mcx, OutRef(slot), agg, params, sub)?;
     }
 
@@ -4437,14 +4657,9 @@ fn init_row_expr<'mcx>(
         .allocate(desc_layout)
         .map_err(|_| mcx.oom(desc_layout.size()))?
         .cast();
-    // SAFETY: fresh allocation of the exact layout; the plan mcx outlives
-    // every eval of this step, so the 'static restamp never escapes it.
-    unsafe {
-        desc_ptr.as_ptr().write(core::mem::transmute::<
-            TupleDescData<'mcx>,
-            TupleDescData<'static>,
-        >(desc));
-    }
+    // fresh allocation of the exact layout; the plan mcx outlives every eval
+    // of this step, so the 'static restamp never escapes it.
+    cell_write(desc_ptr, erase_tupdesc_lifetime(desc));
 
     Ok(Step::RowExprStep {
         elems,
@@ -4469,7 +4684,7 @@ fn init_json_constructor<'mcx>(
     sub: Option<SubplanCompileEnv>,
 ) -> PgResult<()> {
     use ::types_nodes::JsonConstructorType as JC;
-    let ctor = node.as_json_constructor_expr().unwrap();
+    let ctor = expect_node_as(node, "JsonConstructorExpr", Node::as_json_constructor_expr)?;
 
     if let Some(func) = ctor.func {
         init_expr_rec(func, state, mcx, out, agg, params, sub)?;
@@ -4477,7 +4692,7 @@ fn init_json_constructor<'mcx>(
         || ctor.r#type == JC::JSCTOR_JSON_SERIALIZE
     {
         init_expr_rec(
-            ctor.args.first().expect("args"),
+            require_field(ctor.args.first(), "JsonConstructorExpr.args")?,
             state,
             mcx,
             out,
@@ -4494,32 +4709,30 @@ fn init_json_constructor<'mcx>(
         let types: NonNull<::types_core::Oid> = alloc_array(mcx, n)?;
 
         for (i, arg) in ctor.args.iter().enumerate() {
-            // SAFETY: i < n slots of the fresh allocations.
-            unsafe {
-                types.as_ptr().add(i).write(expr_type(arg));
-                if let Some(c) = arg.as_const() {
-                    slots.as_ptr().add(i).write(::datum::NullableDatum {
+            // i < n slots of the fresh allocations.
+            cell_write(cell_at(types, i), expr_type(arg));
+            if let Some(c) = arg.as_const() {
+                cell_write(
+                    cell_at(slots, i),
+                    ::datum::NullableDatum {
                         value: c.constvalue,
                         isnull: c.constisnull,
-                    });
-                    continue;
-                }
-                let slot = NonNull::new_unchecked(slots.as_ptr().add(i));
-                init_expr_rec(arg, state, mcx, OutRef(slot), agg, params, sub)?;
+                    },
+                );
+                continue;
             }
+            let slot = cell_at(slots, i);
+            init_expr_rec(arg, state, mcx, OutRef(slot), agg, params, sub)?;
         }
 
-        let is_jsonb = ctor
-            .returning
-            .expect("returning")
-            .format
-            .expect("format")
-            .format_type
-            == ::types_nodes::primnodes::JsonFormatType::JS_FORMAT_JSONB;
+        let returning = require_field(ctor.returning, "JsonConstructorExpr.returning")?;
+        let format = require_field(returning.format, "JsonReturning.format")?;
+        let is_jsonb =
+            format.format_type == ::types_nodes::primnodes::JsonFormatType::JS_FORMAT_JSONB;
 
         let (scalar_json, scalar_jsonb) = if ctor.r#type == JC::JSCTOR_JSON_SCALAR {
-            // SAFETY: nargs == 1 for JSCTOR_JSON_SCALAR; types[0] just written.
-            let typid = unsafe { types.as_ptr().read() };
+            // nargs == 1 for JSCTOR_JSON_SCALAR; types[0] just written.
+            let typid = cell_read(types);
             // Raw write: the carriers hold an FmgrInfo (droppy fn_extra slot);
             // like FuncFrame flinfo they are released by plan teardown, never
             // by arena drop.
@@ -4527,14 +4740,12 @@ fn init_json_constructor<'mcx>(
                 let cat = ::adt_jsonb::tojsonb::json_categorize_type(typid)?;
                 let slot: NonNull<::adt_jsonb::tojsonb::ValCategory> =
                     alloc_array_nodrop_exempt(mcx, 1)?;
-                // SAFETY: fresh exclusive allocation.
-                unsafe { slot.as_ptr().write(cat) };
+                cell_write(slot, cat);
                 (None, Some(slot))
             } else {
                 let cat = ::adt_json::tojson::json_categorize_type(typid)?;
                 let slot: NonNull<::adt_json::tojson::TypeCat> = alloc_array_nodrop_exempt(mcx, 1)?;
-                // SAFETY: fresh exclusive allocation.
-                unsafe { slot.as_ptr().write(cat) };
+                cell_write(slot, cat);
                 (Some(slot), None)
             }
         } else {
@@ -4593,8 +4804,8 @@ fn alloc_json_expr_state<'mcx>(
     v: crate::steps::JsonExprState,
 ) -> PgResult<NonNull<crate::steps::JsonExprState>> {
     let p: NonNull<crate::steps::JsonExprState> = alloc_array_nodrop_exempt(mcx, 1)?;
-    // SAFETY: fresh exclusive allocation.
-    unsafe { p.write(v) };
+    // fresh exclusive allocation.
+    cell_write(p, v);
     Ok(p)
 }
 
@@ -4613,17 +4824,16 @@ fn init_json_expr<'mcx>(
     use ::types_nodes::primnodes::{
         JsonBehavior, JsonBehaviorType, JsonExprOp, JsonWrapper as NodeWrapper,
     };
-    use core::ptr::addr_of_mut;
 
-    let jsexpr = node.as_json_expr().unwrap();
-    let on_error: &JsonBehavior<'_> = jsexpr
-        .on_error
-        .expect("JsonExpr.on_error")
-        .as_json_behavior()
-        .unwrap();
-    let on_empty: Option<&JsonBehavior<'_>> =
-        jsexpr.on_empty.map(|n| n.as_json_behavior().unwrap());
-    let returning = jsexpr.returning.expect("JsonExpr.returning");
+    let jsexpr = expect_node_as(node, "JsonExpr", Node::as_json_expr)?;
+    let on_error_node = require_field(jsexpr.on_error, "JsonExpr.on_error")?;
+    let on_error: &JsonBehavior<'_> =
+        expect_node_as(on_error_node, "JsonBehavior", Node::as_json_behavior)?;
+    let on_empty: Option<&JsonBehavior<'_>> = jsexpr
+        .on_empty
+        .map(|n| expect_node_as(n, "JsonBehavior", Node::as_json_behavior))
+        .transpose()?;
+    let returning = require_field(jsexpr.returning, "JsonExpr.returning")?;
     let returning_domain = lsyscache::get_typtype(returning.typid)? == lsyscache::TYPTYPE_DOMAIN;
 
     let nvars = jsexpr.passing_values.len();
@@ -4641,10 +4851,10 @@ fn init_json_expr<'mcx>(
         mcx,
         crate::steps::JsonExprState {
             op: jsexpr.op,
-            // SAFETY: the node arena outlives the program (RowNullState restamp shape).
+            // the node arena outlives the program (RowNullState restamp shape).
             column_name: jsexpr
                 .column_name
-                .map(|s| NonNull::from(unsafe { core::mem::transmute::<&str, &'static str>(s) })),
+                .map(|s| NonNull::from(erase_static_str(s))),
             wrapper,
             returning_typid: returning.typid,
             use_io_coercion: jsexpr.use_io_coercion,
@@ -4667,14 +4877,14 @@ fn init_json_expr<'mcx>(
             escontext: ::types_fmgr::ErrorSaveNode::new(false),
         },
     )?;
-    let jsp = jsestate.as_ptr();
-    // SAFETY: field projections of the live compile-allocated state.
-    let (fmt_out, path_out, error_out, empty_out) = unsafe {
+    // field projections of the live compile-allocated state.
+    let (fmt_out, path_out, error_out, empty_out) = {
+        let js = state_mut(jsestate);
         (
-            OutRef(NonNull::new_unchecked(addr_of_mut!((*jsp).formatted_expr))),
-            OutRef(NonNull::new_unchecked(addr_of_mut!((*jsp).pathspec))),
-            OutRef(NonNull::new_unchecked(addr_of_mut!((*jsp).error))),
-            OutRef(NonNull::new_unchecked(addr_of_mut!((*jsp).empty))),
+            OutRef(NonNull::from(&mut js.formatted_expr)),
+            OutRef(NonNull::from(&mut js.pathspec)),
+            OutRef(NonNull::from(&mut js.error)),
+            OutRef(NonNull::from(&mut js.empty)),
         )
     };
 
@@ -4692,7 +4902,7 @@ fn init_json_expr<'mcx>(
 
     let mut jumps_return_null: PgVec<'_, usize> = PgVec::new_in(mcx);
     init_expr_rec(
-        jsexpr.formatted_expr.expect("JsonExpr.formatted_expr"),
+        require_field(jsexpr.formatted_expr, "JsonExpr.formatted_expr")?,
         state,
         mcx,
         fmt_out,
@@ -4711,7 +4921,7 @@ fn init_json_expr<'mcx>(
     )?;
 
     init_expr_rec(
-        jsexpr.path_spec.expect("JsonExpr.path_spec"),
+        require_field(jsexpr.path_spec, "JsonExpr.path_spec")?,
         state,
         mcx,
         path_out,
@@ -4737,20 +4947,21 @@ fn init_json_expr<'mcx>(
     {
         let name = argname
             .as_string()
-            .expect("passing name is a String node")
+            .ok_or_else(|| internal_error("passing name is not a String node"))?
             .sval;
-        // SAFETY: i < nvars fresh slots; the node arena outlives the program.
-        unsafe {
-            vars.as_ptr().add(i).write(JsonPathVariable {
-                name: core::mem::transmute::<&[u8], &'static [u8]>(name.as_bytes()),
+        // i < nvars fresh slots; the node arena outlives the program.
+        cell_write(
+            cell_at(vars, i),
+            JsonPathVariable {
+                name: erase_static_bytes(name.as_bytes()),
                 typid: expr_type(argexpr),
                 typmod: expr_typmod_closed(argexpr),
                 value: ::datum::Datum::null(),
                 isnull: true,
-            });
-        }
-        // SAFETY: i < nvars slots of the fresh cell array.
-        let cell = unsafe { NonNull::new_unchecked(var_cells.as_ptr().add(i)) };
+            },
+        );
+        // i < nvars slots of the fresh cell array.
+        let cell = cell_at(var_cells, i);
         init_expr_rec(argexpr, state, mcx, OutRef(cell), agg, params, sub)?;
     }
 
@@ -4792,9 +5003,9 @@ fn init_json_expr<'mcx>(
     )?;
 
     let soft = on_error.btype != JsonBehaviorType::JSON_BEHAVIOR_ERROR;
-    // SAFETY: field projection of the live state; ErrorSaveNode leads with FmNode.
+    // field projection of the live state; ErrorSaveNode leads with FmNode.
     let esc_ptr: Option<NonNull<::types_fmgr::ErrorSaveNode>> =
-        soft.then(|| unsafe { NonNull::new_unchecked(addr_of_mut!((*jsp).escontext)) });
+        soft.then(|| NonNull::from(&mut state_mut(jsestate).escontext));
 
     let mut jump_eval_coercion = -1i32;
     if jsexpr.use_json_coercion {
@@ -4812,19 +5023,23 @@ fn init_json_expr<'mcx>(
         let (typinput, typioparam) = lsyscache::getTypeInputInfo(returning.typid)?;
         let flinfo = fmgr_core::fmgr_info(typinput)?;
         let in_frame = FuncFrame::new_in(mcx, flinfo, 3, ::types_core::primitive::InvalidOid)?;
-        // SAFETY: slots 1/2 of the fresh 3-arg fcinfo image, written once at compile.
-        unsafe {
-            in_frame.arg_slot(1).write(::datum::NullableDatum {
+        // slots 1/2 of the fresh 3-arg fcinfo image, written once at compile.
+        cell_write(
+            in_frame.arg_slot(1),
+            ::datum::NullableDatum {
                 value: ::datum::Datum::from_oid(typioparam),
                 isnull: false,
-            });
-            in_frame.arg_slot(2).write(::datum::NullableDatum {
+            },
+        );
+        cell_write(
+            in_frame.arg_slot(2),
+            ::datum::NullableDatum {
                 value: ::datum::Datum::from_i32(returning.typmod),
                 isnull: false,
-            });
-            if let Some(esc) = esc_ptr {
-                crate::steps::fcinfo_mut(in_frame.fcinfo, 3).context = Some(esc.cast());
-            }
+            },
+        );
+        if let Some(esc) = esc_ptr {
+            in_frame.fcinfo_mut().context = Some(esc.cast());
         }
         let call = FuncCall {
             fcinfo: in_frame.fcinfo,
@@ -4837,11 +5052,9 @@ fn init_json_expr<'mcx>(
             .try_reserve(1)
             .map_err(|_| mcx.oom(core::mem::size_of::<FuncFrame<'_>>()))?;
         state.frames.push(in_frame);
-        // SAFETY: live compile-allocated state, sole reference here.
-        unsafe { (*jsp).input_fcinfo = Some(call) };
+        state_mut(jsestate).input_fcinfo = Some(call);
     }
-    // SAFETY: as above.
-    unsafe { (*jsp).jump_eval_coercion = jump_eval_coercion };
+    state_mut(jsestate).jump_eval_coercion = jump_eval_coercion;
 
     if jump_eval_coercion >= 0 && soft {
         push_step(state, mcx, Step::JsonCoercionFinish { jsestate, out })?;
@@ -4865,8 +5078,7 @@ fn init_json_expr<'mcx>(
 
     let mut jumps_to_end: PgVec<'_, usize> = PgVec::new_in(mcx);
     if on_error.btype != JsonBehaviorType::JSON_BEHAVIOR_ERROR && !null_const_shortcut(on_error) {
-        // SAFETY: live compile-allocated state, sole reference here.
-        unsafe { (*jsp).jump_error = state.steps.len() as i32 };
+        state_mut(jsestate).jump_error = state.steps.len() as i32;
         jumps_to_end.push(state.steps.len());
         push_step(
             state,
@@ -4880,7 +5092,7 @@ fn init_json_expr<'mcx>(
         let saved_escontext = state.escontext;
         state.escontext = esc_ptr;
         init_expr_rec(
-            on_error.expr.expect("JsonBehavior.expr"),
+            require_field(on_error.expr, "JsonBehavior.expr")?,
             state,
             mcx,
             out,
@@ -4912,8 +5124,7 @@ fn init_json_expr<'mcx>(
     if let Some(on_empty) = on_empty {
         if on_empty.btype != JsonBehaviorType::JSON_BEHAVIOR_ERROR && !null_const_shortcut(on_empty)
         {
-            // SAFETY: live compile-allocated state, sole reference here.
-            unsafe { (*jsp).jump_empty = state.steps.len() as i32 };
+            state_mut(jsestate).jump_empty = state.steps.len() as i32;
             jumps_to_end.push(state.steps.len());
             push_step(
                 state,
@@ -4927,7 +5138,7 @@ fn init_json_expr<'mcx>(
             let saved_escontext = state.escontext;
             state.escontext = esc_ptr;
             init_expr_rec(
-                on_empty.expr.expect("JsonBehavior.expr"),
+                require_field(on_empty.expr, "JsonBehavior.expr")?,
                 state,
                 mcx,
                 out,
@@ -4964,8 +5175,7 @@ fn init_json_expr<'mcx>(
             _ => unreachable!(),
         }
     }
-    // SAFETY: live compile-allocated state, sole reference here.
-    unsafe { (*jsp).jump_end = done as i32 };
+    state_mut(jsestate).jump_end = done as i32;
     Ok(())
 }
 
@@ -4985,10 +5195,11 @@ fn init_json_coercion<'mcx>(
         exists_coerce && lsyscache::getBaseType(returning.typid)? == ::types_core::catalog::INT4OID;
     let exists_check_domain = exists_coerce && typcache::DomainHasConstraints(returning.typid)?;
     let jc: NonNull<crate::steps::JsonCoercionState> = alloc_array_nodrop_exempt(mcx, 1)?;
-    // SAFETY: fresh exclusive allocation; the compile mcx outlives every eval
-    // of this step, so the 'static restamp never escapes it.
-    unsafe {
-        jc.as_ptr().write(crate::steps::JsonCoercionState {
+    // fresh exclusive allocation; the compile mcx outlives every eval of this
+    // step, so the 'static restamp never escapes it.
+    cell_write(
+        jc,
+        crate::steps::JsonCoercionState {
             targettype: returning.typid,
             targettypmod: returning.typmod,
             omit_quotes,
@@ -4997,9 +5208,9 @@ fn init_json_coercion<'mcx>(
             exists_check_domain,
             escontext,
             cache: None,
-            mcx: core::mem::transmute::<Mcx<'mcx>, Mcx<'static>>(mcx),
-        });
-    }
+            mcx: erase_mcx_lifetime(mcx),
+        },
+    );
     let frame_ix = state.frames.len() as u32;
     let frame = FuncFrame::new_in(mcx, FmgrInfo::unresolved(), 0, 0)?;
     state
@@ -5030,7 +5241,7 @@ fn init_coerce_to_domain<'mcx>(
     params: ParamBind<'mcx>,
     sub: Option<SubplanCompileEnv>,
 ) -> PgResult<()> {
-    let cd = node.as_coerce_to_domain().unwrap();
+    let cd = expect_node_as(node, "CoerceToDomain", Node::as_coerce_to_domain)?;
     init_expr_rec(cd.arg, state, mcx, out, agg, params, sub)?;
 
     let cref = typcache::DomainConstraintRef::init(cd.resulttype)?;
@@ -5077,8 +5288,10 @@ fn init_coerce_to_domain<'mcx>(
                 let save = state.innermost_domain;
                 state.innermost_domain = Some(dv);
                 init_expr_rec(
-                    con.check_expr
-                        .expect("CHECK DomainConstraintState carries check_expr"),
+                    require_field(
+                        con.check_expr,
+                        "CHECK DomainConstraintState carries check_expr",
+                    )?,
                     state,
                     mcx,
                     OutRef(check),
@@ -5110,8 +5323,8 @@ fn init_coerce_to_domain<'mcx>(
 
 fn str_in<'mcx>(mcx: Mcx<'mcx>, s: &str) -> PgResult<&'mcx str> {
     let bytes = ::mcx::slice_borrow_in(mcx, s.as_bytes())?;
-    // SAFETY: byte-for-byte copy of a &str.
-    Ok(unsafe { core::str::from_utf8_unchecked(bytes) })
+    // Byte-for-byte copy of a &str: valid UTF-8 by construction.
+    core::str::from_utf8(bytes).map_err(|_| internal_error("compiled string is not UTF-8"))
 }
 
 // C ExecInitExprRec T_BoolExpr: args evaluate into the BoolExpr's own output,
@@ -5126,7 +5339,7 @@ fn init_bool_expr<'mcx>(
     sub: Option<SubplanCompileEnv>,
 ) -> PgResult<()> {
     use ::types_nodes::primnodes::BoolExprType;
-    let b = node.as_bool_expr().unwrap();
+    let b = expect_node_as(node, "BoolExpr", Node::as_bool_expr)?;
     let nargs = b.args.len();
     if b.boolop == BoolExprType::NOT_EXPR {
         assert!(nargs == 1, "NOT with {nargs} args");
@@ -5196,7 +5409,7 @@ fn init_case_expr<'mcx>(
     params: ParamBind<'mcx>,
     sub: Option<SubplanCompileEnv>,
 ) -> PgResult<()> {
-    let c = node.as_case_expr().unwrap();
+    let c = expect_node_as(node, "CaseExpr", Node::as_case_expr)?;
     let caseval = match c.arg {
         Some(arg) => {
             let slot = alloc_nullable_datum(mcx)?;
@@ -5212,12 +5425,12 @@ fn init_case_expr<'mcx>(
 
     let mut adjust_jumps: PgVec<'_, usize> = PgVec::new_in(mcx);
     for w in c.args.iter() {
-        let cw = w.as_case_when().expect("CaseWhen");
+        let cw = expect_node_as(w, "CaseWhen", Node::as_case_when)?;
 
         let save_innermost = state.innermost_case;
         state.innermost_case = caseval;
         init_expr_rec(
-            cw.expr.expect("CaseWhen.expr"),
+            require_field(cw.expr, "CaseWhen.expr")?,
             state,
             mcx,
             out,
@@ -5238,7 +5451,7 @@ fn init_case_expr<'mcx>(
         )?;
 
         init_expr_rec(
-            cw.result.expect("CaseWhen.result"),
+            require_field(cw.result, "CaseWhen.result")?,
             state,
             mcx,
             out,
@@ -5260,9 +5473,7 @@ fn init_case_expr<'mcx>(
         }
     }
 
-    let defresult = c
-        .defresult
-        .expect("transformCaseExpr always adds a default");
+    let defresult = require_field(c.defresult, "CaseExpr default result")?;
     init_expr_rec(defresult, state, mcx, out, agg, params, sub)?;
 
     let done = state.steps.len() as u32;
@@ -5282,20 +5493,15 @@ fn init_case_expr<'mcx>(
 // the Copy carrier owns nothing.
 pub fn erase_fn_expr<'mcx>(mcx: Mcx<'mcx>, node: Node<'mcx>) -> PgResult<FnExprErased> {
     let stored: &Node<'mcx> = ::mcx::forget_box_in(mcx, node)?;
-    // SAFETY: same-layout lifetime erasure for the Any cast; the plan arena
-    // owns the node and outlives the FmgrInfo (from_node_ref's contract).
-    let stored: &Node<'static> =
-        unsafe { core::mem::transmute::<&Node<'mcx>, &Node<'static>>(stored) };
-    // SAFETY: as above — the arena outlives every downcast_ref reader.
-    Ok(unsafe { FnExprErased::from_node_ref(stored) })
+    Ok(erase_node_fn_expr(stored))
 }
 
 fn alloc_bool(mcx: Mcx<'_>) -> PgResult<NonNull<bool>> {
     let layout = core::alloc::Layout::new::<bool>();
     let raw = mcx.allocate(layout).map_err(|_| mcx.oom(layout.size()))?;
     let p: NonNull<bool> = raw.cast();
-    // SAFETY: fresh allocation of the exact layout.
-    unsafe { p.write(false) };
+    // fresh allocation of the exact layout.
+    cell_write(p, false);
     Ok(p)
 }
 
@@ -5333,15 +5539,14 @@ fn init_minmax<'mcx>(
         .map_err(|_| mcx.oom(core::mem::size_of::<FuncFrame<'_>>()))?;
     state.frames.push(frame);
 
-    let layout =
-        core::alloc::Layout::array::<::datum::NullableDatum>(nelems).expect("minmax slots layout");
+    let layout = array_layout::<::datum::NullableDatum>(nelems, "minmax slots")?;
     let slots: NonNull<::datum::NullableDatum> = mcx
         .allocate(layout)
         .map_err(|_| mcx.oom(layout.size()))?
         .cast();
     for (i, arg) in mm.args.iter().enumerate() {
-        // SAFETY: i < nelems of the freshly allocated slot array.
-        let arg_out = OutRef(unsafe { NonNull::new_unchecked(slots.as_ptr().add(i)) });
+        // i < nelems of the freshly allocated slot array.
+        let arg_out = OutRef(cell_at(slots, i));
         init_expr_rec(arg, state, mcx, arg_out, agg, params, sub)?;
     }
     Ok(Step::MinMax {
@@ -5371,14 +5576,17 @@ fn init_param(param: &Param, params: ParamBind<'_>, out: OutRef) -> PgResult<Ste
     let paramid = param.paramid;
     match param.paramkind {
         ParamKind::PARAM_EXEC => {
-            assert!(
-                paramid >= 0 && (paramid as u32) < params.n_exec,
-                "EEOP_PARAM_EXEC: paramid {paramid} outside es_param_exec_vals[0..{}]",
-                params.n_exec
-            );
-            let base = params.exec_vals.expect("n_exec > 0 implies a base pointer");
-            // SAFETY: paramid bounds-checked against the once-sized array.
-            let prm = unsafe { NonNull::new_unchecked(base.as_ptr().add(paramid as usize)) };
+            if paramid < 0 || (paramid as u32) >= params.n_exec {
+                return Err(internal_error(format!(
+                    "EEOP_PARAM_EXEC: paramid {paramid} outside es_param_exec_vals[0..{}]",
+                    params.n_exec
+                )));
+            }
+            let base = params.exec_vals.ok_or_else(|| {
+                internal_error("EEOP_PARAM_EXEC: n_exec > 0 implies a base pointer")
+            })?;
+            // paramid bounds-checked against the once-sized array.
+            let prm = cell_at(base, paramid as usize);
             Ok(Step::ParamExec {
                 prm,
                 out,
@@ -5546,7 +5754,7 @@ fn init_coerce_via_io<'mcx>(
     params: ParamBind<'mcx>,
     sub: Option<SubplanCompileEnv>,
 ) -> PgResult<()> {
-    let cio = node.as_coerce_via_io().unwrap();
+    let cio = expect_node_as(node, "CoerceViaIO", Node::as_coerce_via_io)?;
     init_expr_rec(cio.arg, state, mcx, out, agg, params, sub)?;
 
     let argtype = expr_type(cio.arg);
@@ -5576,18 +5784,22 @@ fn init_coerce_via_io<'mcx>(
     let flinfo_in = fmgr_core::fmgr_info(infunc)?;
     let in_strict = flinfo_in.fn_strict;
     let frame_in = FuncFrame::new_in(mcx, flinfo_in, 3, ::types_core::primitive::InvalidOid)?;
-    // SAFETY: slots 1/2 of the frame's freshly allocated 3-arg fcinfo,
-    // written once at compile (C sets them in ExecInitExprRec).
-    unsafe {
-        frame_in.arg_slot(1).write(::datum::NullableDatum {
+    // slots 1/2 of the frame's freshly allocated 3-arg fcinfo, written once
+    // at compile (C sets them in ExecInitExprRec).
+    cell_write(
+        frame_in.arg_slot(1),
+        ::datum::NullableDatum {
             value: ::datum::Datum::from_oid(typioparam),
             isnull: false,
-        });
-        frame_in.arg_slot(2).write(::datum::NullableDatum {
+        },
+    );
+    cell_write(
+        frame_in.arg_slot(2),
+        ::datum::NullableDatum {
             value: ::datum::Datum::from_i32(-1),
             isnull: false,
-        });
-    }
+        },
+    );
     let incall = FuncCall {
         fcinfo: frame_in.fcinfo,
         flinfo: frame_in.flinfo,
@@ -5595,9 +5807,9 @@ fn init_coerce_via_io<'mcx>(
         nargs: 3,
     };
     if let Some(esc) = state.escontext {
-        // SAFETY: fresh 3-arg fcinfo image; the ErrorSaveNode outlives the
-        // program (it lives in the owning JsonExprState).
-        unsafe { crate::steps::fcinfo_mut(frame_in.fcinfo, 3).context = Some(esc.cast()) };
+        // fresh 3-arg fcinfo image; the ErrorSaveNode outlives the program
+        // (it lives in the owning JsonExprState).
+        frame_in.fcinfo_mut().context = Some(esc.cast());
     }
     state.frames.push(frame_in);
 
@@ -5611,8 +5823,8 @@ fn init_coerce_via_io<'mcx>(
         .allocate(core::alloc::Layout::new::<crate::steps::IoCoerceCalls>())
         .map_err(|_| mcx.oom(core::mem::size_of::<crate::steps::IoCoerceCalls>()))?;
     let p: NonNull<crate::steps::IoCoerceCalls> = raw.cast();
-    // SAFETY: fresh allocation of the exact layout.
-    unsafe { p.write(calls) };
+    // fresh allocation of the exact layout.
+    cell_write(p, calls);
     if state.escontext.is_some() {
         push_step(state, mcx, Step::IoCoerceSafe { calls: p, out })
     } else {
@@ -5632,7 +5844,7 @@ fn init_array_coerce<'mcx>(
     params: ParamBind<'mcx>,
     sub: Option<SubplanCompileEnv>,
 ) -> PgResult<()> {
-    let ace = node.as_array_coerce_expr().unwrap();
+    let ace = expect_node_as(node, "ArrayCoerceExpr", Node::as_array_coerce_expr)?;
     init_expr_rec(ace.arg, state, mcx, out, agg, params, sub)?;
 
     let resultelemtype = ::lsyscache::get_element_type(ace.resulttype)?;
@@ -5646,7 +5858,7 @@ fn init_array_coerce<'mcx>(
     let (ret_typlen, ret_typbyval, ret_typalign) =
         ::lsyscache::get_typlenbyvalalign(resultelemtype)?;
 
-    let elemexpr = ace.elemexpr.expect("ArrayCoerceExpr has an elemexpr");
+    let elemexpr = require_field(ace.elemexpr, "ArrayCoerceExpr.elemexpr")?;
     let slot = alloc_nullable_datum(mcx)?;
     let mut substate = ExprState::new_boxed_in(mcx)?;
     create_expr_setup_steps(&mut substate, mcx, &[elemexpr], None, ParamBind::NONE, None)?;
@@ -5704,7 +5916,7 @@ fn init_convert_rowtype<'mcx>(
     params: ParamBind<'mcx>,
     sub: Option<SubplanCompileEnv>,
 ) -> PgResult<()> {
-    let convert = node.as_convert_rowtype_expr().unwrap();
+    let convert = expect_node_as(node, "ConvertRowtypeExpr", Node::as_convert_rowtype_expr)?;
     init_expr_rec(convert.arg, state, mcx, out, agg, params, sub)?;
 
     let frame_ix = state.frames.len() as u32;
@@ -5720,8 +5932,8 @@ fn init_convert_rowtype<'mcx>(
         outputtype: convert.resulttype,
         descriptor_ids: None,
         map: None,
-        // SAFETY: the compile context outlives every evaluation of this state.
-        mcx: unsafe { core::mem::transmute::<Mcx<'mcx>, Mcx<'static>>(mcx) },
+        // the compile context outlives every evaluation of this state.
+        mcx: erase_mcx_lifetime(mcx),
     };
     let p = alloc_state(mcx, crs)?;
     push_step(
@@ -5877,14 +6089,15 @@ fn init_func<'mcx>(
     let mut const_null_bits: u16 = 0;
     for (argno, arg) in args.iter().enumerate() {
         if let Some(con) = arg.as_const() {
-            // SAFETY: slot is inside the frame's freshly allocated fcinfo;
-            // consts are written in place once at compile, never per row.
-            unsafe {
-                frame.arg_slot(argno).write(::datum::NullableDatum {
+            // slot is inside the frame's freshly allocated fcinfo; consts are
+            // written in place once at compile, never per row.
+            cell_write(
+                frame.arg_slot(argno),
+                ::datum::NullableDatum {
                     value: con.constvalue,
                     isnull: con.constisnull,
-                })
-            };
+                },
+            );
             if argno < 16 {
                 const_bits |= 1 << argno;
                 if con.constisnull {
@@ -5908,8 +6121,8 @@ fn init_func<'mcx>(
     state.frames.push(frame);
     for (argno, arg) in args.iter().enumerate() {
         if arg.as_const().is_none() {
-            // SAFETY: argno < nargs of the image `call.fcinfo` points at.
-            let arg_out = OutRef(unsafe { crate::steps::arg_slot_of(call.fcinfo, argno) });
+            // argno < nargs of the image `call.fcinfo` points at.
+            let arg_out = OutRef(call.arg_slot(argno));
             init_expr_rec(arg, state, mcx, arg_out, agg, params, sub)?;
         }
     }
@@ -5989,8 +6202,8 @@ pub(crate) fn ready_expr(state: &mut ExprState<'_>) {
                 );
             }
             Step::JsonExprPath { jsestate, .. } => {
-                // SAFETY: compile-allocated state fully written by init_json_expr.
-                let js = unsafe { jsestate.as_ref() };
+                // compile-allocated state fully written by init_json_expr.
+                let js = state_ref(*jsestate);
                 for j in [
                     js.jump_error,
                     js.jump_empty,
@@ -6139,22 +6352,20 @@ fn arg_index_of(call: &FuncCall, out: OutRef) -> Option<u8> {
     if call.nargs != 2 {
         return None;
     }
-    // SAFETY: args 0/1 of the call's live 2-arg fcinfo image.
-    unsafe {
-        if out.0 == crate::steps::arg_slot_of(call.fcinfo, 0) {
-            Some(0)
-        } else if out.0 == crate::steps::arg_slot_of(call.fcinfo, 1) {
-            Some(1)
-        } else {
-            None
-        }
+    // args 0/1 of the call's live 2-arg fcinfo image.
+    if out.0 == call.arg_slot(0) {
+        Some(0)
+    } else if out.0 == call.arg_slot(1) {
+        Some(1)
+    } else {
+        None
     }
 }
 
 // Thin-ABI carrier when the resolved fn has a referee'd thin twin.
 fn thin_call(call: &FuncCall) -> Option<crate::steps::CallThin> {
     // SAFETY: frame-owned mcx-boxed FmgrInfo, live for 'mcx.
-    let fl = unsafe { call.flinfo.as_ref() };
+    let fl = call.flinfo();
     let f = fmgr_core::fmgr_thin_builtin(fl, call.nargs as i16)?;
     Some(crate::steps::CallThin {
         fcinfo: call.fcinfo,
@@ -6817,7 +7028,7 @@ fn select_qual_var_cmp_var(state: &ExprState<'_>) -> Option<Kernel> {
     }
     let frame = &state.frames[call.frame as usize];
     // SAFETY: frame-owned mcx-boxed FmgrInfo, read-only here.
-    let cmp = CmpOp::for_fn_oid(unsafe { frame.flinfo.as_ref() }.fn_oid)?;
+    let cmp = CmpOp::for_fn_oid(frame.flinfo_ref().fn_oid)?;
     let (arg0, arg1) = (frame.arg_slot(0), frame.arg_slot(1));
     let (a, b) = if out0.0 == arg0 && out1.0 == arg1 {
         ((s0, a0), (s1, a1))
@@ -6867,7 +7078,7 @@ fn select_fused_qual(state: &ExprState<'_>) -> Option<Kernel> {
 
     let frame = &state.frames[call.frame as usize];
     // SAFETY: frame-owned mcx-boxed FmgrInfo, read-only here.
-    let cmp = CmpOp::for_fn_oid(unsafe { frame.flinfo.as_ref() }.fn_oid)?;
+    let cmp = CmpOp::for_fn_oid(frame.flinfo_ref().fn_oid)?;
     let var_is_arg0 = var_out.0 == frame.arg_slot(0);
     let const_argno = if var_is_arg0 { 1usize } else { 0 };
     if var_out.0 != frame.arg_slot(if var_is_arg0 { 0 } else { 1 }) {
@@ -6877,8 +7088,8 @@ fn select_fused_qual(state: &ExprState<'_>) -> Option<Kernel> {
     {
         return None;
     }
-    // SAFETY: const arg slot was written at compile and never re-targeted.
-    let konst = unsafe { frame.arg_slot(const_argno).read().value };
+    // const arg slot was written at compile and never re-targeted.
+    let konst = cell_read(frame.arg_slot(const_argno)).value;
     let cmp = if var_is_arg0 { cmp } else { cmp.commuted() };
     Some(Kernel::QualScanVarCmpConst { attnum, konst, cmp })
 }
@@ -6893,10 +7104,6 @@ fn select_fused_qual(state: &ExprState<'_>) -> Option<Kernel> {
 // step, arg order (LIKE does not commute), pattern shape, encoding, or
 // pattern-Const header form refuses.
 fn select_scan_contains_clause(state: &ExprState<'_>) -> Option<crate::steps::ScanContainsClause> {
-    use ::types_tuple::varatt::{
-        varatt_is_1b, varatt_is_1b_e, varatt_is_4b_u, varsize_1b, varsize_4b, VARHDRSZ,
-        VARHDRSZ_SHORT,
-    };
     let steps = state.steps.as_slice();
     if steps.len() != 5 {
         return None;
@@ -6924,7 +7131,7 @@ fn select_scan_contains_clause(state: &ExprState<'_>) -> Option<crate::steps::Sc
     let frame = &state.frames[call.frame as usize];
     // textlike's pg_proc entries (like.c texticlike/nlike stay per-row).
     // SAFETY: frame-owned mcx-boxed FmgrInfo, read-only here.
-    let fn_oid = unsafe { frame.flinfo.as_ref() }.fn_oid;
+    let fn_oid = frame.flinfo_ref().fn_oid;
     if !matches!(fn_oid, 850 | 1569 | 1631) {
         return None;
     }
@@ -6943,26 +7150,19 @@ fn select_scan_contains_clause(state: &ExprState<'_>) -> Option<crate::steps::Sc
         return None;
     }
     // Collation must be valid (invalid errors per-row; refuse so it does).
-    // SAFETY: frame-owned live fcinfo image, read-only borrow.
-    let collation = unsafe { crate::steps::fcinfo_mut(frame.fcinfo, frame.nargs) }.fncollation;
+    // frame-owned live fcinfo image, read-only borrow.
+    let collation = frame.collation();
     if !::types_core::OidIsValid(collation) {
         return None;
     }
     // Pattern classification over the Const's varlena payload. Plan consts
     // are in-memory varlenas (1B short or plain 4B); anything else refuses.
-    // SAFETY: const arg slot was written at compile and never re-targeted.
-    let pat = unsafe { frame.arg_slot(1).read().value };
+    // const arg slot was written at compile and never re-targeted.
+    let pat = cell_read(frame.arg_slot(1)).value;
     let p = pat.as_usize() as *const u8;
-    // SAFETY: non-null compile-time text Const datum, readable via header.
-    let bytes: &[u8] = unsafe {
-        if varatt_is_1b(p) && !varatt_is_1b_e(p) {
-            core::slice::from_raw_parts(p.add(VARHDRSZ_SHORT), varsize_1b(p) - VARHDRSZ_SHORT)
-        } else if varatt_is_4b_u(p) {
-            core::slice::from_raw_parts(p.add(VARHDRSZ), varsize_4b(p) - VARHDRSZ)
-        } else {
-            return None;
-        }
-    };
+    // Non-null compile-time text Const datum, readable via header; any
+    // non-plain form refuses.
+    let bytes = datum_plain_payload(p)?;
     // Shape: leading '%' run + metachar-free non-empty literal + trailing
     // '%' run. Any '_' or '\' anywhere refuses (escape/underscore classes);
     // any '%' inside the literal refuses (multi-segment patterns).
@@ -6981,8 +7181,7 @@ fn select_scan_contains_clause(state: &ExprState<'_>) -> Option<crate::steps::Sc
     Some(crate::steps::ScanContainsClause::new(
         attnum,
         collation,
-        // SAFETY: in-bounds pointer into the live const varlena payload.
-        unsafe { core::ptr::NonNull::new_unchecked(needle.as_ptr() as *mut u8) },
+        NonNull::from(&needle[0]),
         needle.len() as u32,
     ))
 }
@@ -7037,7 +7236,7 @@ fn select_scan_cmp_clauses(state: &ExprState<'_>) -> Option<crate::steps::ScanCm
         }
         let frame = &state.frames[call.frame as usize];
         // SAFETY: frame-owned mcx-boxed FmgrInfo, read-only here.
-        let cmp = CmpOp::for_fn_oid(unsafe { frame.flinfo.as_ref() }.fn_oid)?;
+        let cmp = CmpOp::for_fn_oid(frame.flinfo_ref().fn_oid)?;
         let var_is_arg0 = var_out.0 == frame.arg_slot(0);
         let const_argno = if var_is_arg0 { 1usize } else { 0 };
         if var_out.0 != frame.arg_slot(if var_is_arg0 { 0 } else { 1 }) {
@@ -7048,8 +7247,8 @@ fn select_scan_cmp_clauses(state: &ExprState<'_>) -> Option<crate::steps::ScanCm
         {
             return None;
         }
-        // SAFETY: const arg slot was written at compile and never re-targeted.
-        let konst = unsafe { frame.arg_slot(const_argno).read().value };
+        // Const arg slot was written at compile and never re-targeted.
+        let konst = cell_read(frame.arg_slot(const_argno)).value;
         let cmp = if var_is_arg0 { cmp } else { cmp.commuted() };
         out.clauses[out.n as usize] = (attnum, cmp, konst);
         out.n += 1;
@@ -7089,7 +7288,7 @@ fn select_scan_proj_cols(state: &ExprState<'_>) -> Option<crate::steps::ScanProj
     // One strict-2 arith call's (op, frame) when its fn is in the census set.
     let arith_call = |call: &crate::steps::FuncCall| -> Option<ProjArithOp> {
         // SAFETY: frame-owned mcx-boxed FmgrInfo, read-only here.
-        let oid = unsafe { state.frames[call.frame as usize].flinfo.as_ref() }.fn_oid;
+        let oid = state.frames[call.frame as usize].flinfo_ref().fn_oid;
         ProjArithOp::for_fn_oid(oid)
     };
     while i < done {
@@ -7157,9 +7356,9 @@ fn select_scan_proj_cols(state: &ExprState<'_>) -> Option<crate::steps::ScanProj
                     {
                         return None;
                     }
-                    // SAFETY: const arg slot written at compile, never
-                    // re-targeted (the qual census reads it the same way).
-                    let konst = unsafe { frame.arg_slot(const_argno).read().value };
+                    // Const arg slot written at compile, never re-targeted
+                    // (the qual census reads it the same way).
+                    let konst = cell_read(frame.arg_slot(const_argno)).value;
                     i += 3;
                     ScanProjCol::ArithVK {
                         op,
@@ -7283,13 +7482,13 @@ fn select_scan_proj_expr_key(state: &ExprState<'_>) -> Option<crate::steps::Scan
                                 {
                                     return None;
                                 }
-                                // SAFETY: const arg slot was written at
-                                // compile and never re-targeted.
-                                args[a] = unsafe { frame.arg_slot(a).read() };
+                                // const arg slot was written at compile and
+                                // never re-targeted.
+                                args[a] = cell_read(frame.arg_slot(a));
                             }
                             // SAFETY: frame-owned mcx-boxed FmgrInfo,
                             // read-only here.
-                            let fn_oid = unsafe { frame.flinfo.as_ref() }.fn_oid;
+                            let fn_oid = frame.flinfo_ref().fn_oid;
                             out.calls[ncalls] = ProjKeyCall {
                                 fn_oid,
                                 collation: frame.collation(),
@@ -7606,7 +7805,7 @@ fn parse_lane_clause(
             return Err("SAOP scalar is not the Var");
         }
         // SAFETY: frame-owned mcx-boxed FmgrInfo, read-only here.
-        let fn_oid = unsafe { frame.flinfo.as_ref() }.fn_oid;
+        let fn_oid = frame.flinfo_ref().fn_oid;
         let elems = decode_saop_const_array(*value, *typlen, *typalign)?;
         ix += 2;
         let Some(Step::Qual { jumpdone }) = steps.get(ix).filter(|_| ix < done) else {
@@ -7673,7 +7872,7 @@ fn parse_lane_clause(
         return Err("comparator is not a strict 2-arg fn");
     }
     // SAFETY: frame-owned mcx-boxed FmgrInfo, read-only here.
-    let fn_oid = unsafe { frame.flinfo.as_ref() }.fn_oid;
+    let fn_oid = frame.flinfo_ref().fn_oid;
     let collation = frame.collation();
     // Resolve which arg each Var feeds: fused vars carry their argno,
     // plain vars are matched by out-slot address.
@@ -7721,9 +7920,8 @@ fn parse_lane_clause(
             if frame.const_null_args & (1 << const_argno) != 0 {
                 return Err("NULL Const comparison");
             }
-            // SAFETY: const arg slot was written at compile and never
-            // re-targeted.
-            let konst = unsafe { frame.arg_slot(const_argno).read().value };
+            // const arg slot was written at compile and never re-targeted.
+            let konst = cell_read(frame.arg_slot(const_argno)).value;
             (
                 LaneCmpClause {
                     col: a,
@@ -7762,14 +7960,12 @@ fn decode_saop_const_array(
     typalign: u8,
 ) -> Result<alloc::vec::Vec<::datum::NullableDatum>, &'static str> {
     let p = value.as_usize() as *const u8;
-    // SAFETY: non-null Const array datum addresses a varlena that lives as
-    // long as the plan (and therefore any lane program built from it).
-    let img: &[u8] = unsafe {
-        if !::types_tuple::varatt::varatt_is_4b_u(p) {
-            return Err("SAOP array is not a flat 4B varlena");
-        }
-        core::slice::from_raw_parts(p, ::types_tuple::varatt::varsize_any(p))
-    };
+    // non-null Const array datum addresses a varlena that lives as long as
+    // the plan (and therefore any lane program built from it).
+    if !datum_is_4b_u(p) {
+        return Err("SAOP array is not a flat 4B varlena");
+    }
+    let img: &[u8] = datum_image_bytes(p);
     let (ndim, dims, _lbs) = ::arrayfuncs::foundation::read_dims_lbounds(img);
     let mut nitems = 1i64;
     for d in &dims[..ndim as usize] {
@@ -7796,16 +7992,14 @@ fn decode_saop_const_array(
             elems.push(::datum::NullableDatum::null());
         } else {
             off = ::arrayfuncs::foundation::att_align_nominal(off, typalign);
-            // SAFETY: off stays within the VARSIZE image per the array
-            // layout; tupmacs::fetch_att (NOT the arrayfuncs one, which
-            // zero-extends) keeps the canonical sign-extension the lane
-            // engine's wide compares rely on.
-            let elt = unsafe {
-                ::types_tuple::tupmacs::fetch_att(img.as_ptr().add(off), true, typlen as i32)
-            };
-            off = ::arrayfuncs::foundation::att_addlength_pointer(off, typlen as i32, unsafe {
-                img.as_ptr().add(off)
-            });
+            // off stays within the VARSIZE image per the array layout;
+            // tupmacs::fetch_att (NOT the arrayfuncs one, which zero-extends)
+            // keeps the canonical sign-extension the lane engine's wide
+            // compares rely on.
+            let ep = crate::steps::slice_ptr_at(img, off);
+            // SAFETY: ep points within the live flat 4B array image.
+            let elt = unsafe { ::types_tuple::tupmacs::fetch_att(ep, true, typlen as i32) };
+            off = ::arrayfuncs::foundation::att_addlength_pointer(off, typlen as i32, ep);
             elems.push(::datum::NullableDatum {
                 value: elt,
                 isnull: false,
@@ -7830,9 +8024,8 @@ fn decode_saop_const_array(
 fn collect_suffix_calls(state: &ExprState<'_>, steps: &[Step]) -> LaneSuffix {
     let mut oids = alloc::vec::Vec::new();
     // SAFETY (all arms): frame-owned mcx-boxed FmgrInfo, read-only here.
-    let push_flinfo = |oids: &mut alloc::vec::Vec<Oid>, fl: NonNull<FmgrInfo>| {
-        oids.push(unsafe { fl.as_ref() }.fn_oid)
-    };
+    let push_flinfo =
+        |oids: &mut alloc::vec::Vec<Oid>, fl: NonNull<FmgrInfo>| oids.push(state_ref(fl).fn_oid);
     for s in steps {
         match s {
             Step::ScanVar { .. }
@@ -7945,7 +8138,7 @@ mod assgn_needs_old_tests {
             },
         )
         .unwrap();
-        assert!(assgn_needs_old(fs));
+        assert!(assgn_needs_old(fs).unwrap());
         let rl = Node::mk(
             mcx,
             RelabelType {
@@ -7958,8 +8151,8 @@ mod assgn_needs_old_tests {
             },
         )
         .unwrap();
-        assert!(assgn_needs_old(rl));
-        assert!(!assgn_needs_old(casetest(mcx)));
+        assert!(assgn_needs_old(rl).unwrap());
+        assert!(!assgn_needs_old(casetest(mcx)).unwrap());
     }
 }
 
@@ -7970,11 +8163,12 @@ fn alloc_row_cache<'mcx>(mcx: Mcx<'mcx>) -> PgResult<NonNull<crate::steps::RowNu
         .allocate(rn_layout)
         .map_err(|_| mcx.oom(rn_layout.size()))?
         .cast();
-    // SAFETY: fresh exact-layout allocation; the compile mcx outlives every
-    // eval of the owning step, so the 'static restamp never escapes it.
-    unsafe {
-        let smcx = core::mem::transmute::<Mcx<'mcx>, Mcx<'static>>(mcx);
-        rn.as_ptr().write(RowNullState {
+    // fresh exact-layout allocation; the compile mcx outlives every eval of
+    // the owning step, so the 'static restamp never escapes it.
+    let smcx = erase_mcx_lifetime(mcx);
+    cell_write(
+        rn,
+        RowNullState {
             tup_type: ::types_core::InvalidOid,
             tup_typmod: -1,
             desc: None,
@@ -7982,8 +8176,8 @@ fn alloc_row_cache<'mcx>(mcx: Mcx<'mcx>) -> PgResult<NonNull<crate::steps::RowNu
             mcx: smcx,
             named: None,
             tupdesc_id: 0,
-        })
-    };
+        },
+    );
     Ok(rn)
 }
 

@@ -152,6 +152,14 @@ where
         loop {
             chk()?;
             if n < 7 {
+                // C forms `a + 1` and `a + n` even for n <= 1, but that is UB
+                // in Rust for an empty slice's dangling pointer. The loops
+                // below cannot run for n <= 1 (and for n == 1 `a.add(1)` is
+                // the one-past-end pointer), so return after the same
+                // interrupt check without doing pointer arithmetic.
+                if n <= 1 {
+                    return Ok(());
+                }
                 let mut pm = a.add(1);
                 while pm < a.add(n) {
                     let mut pl = pm;
@@ -311,14 +319,57 @@ mod tests {
     }
 
     #[test]
+    fn empty_and_singleton_inputs_are_noops() {
+        // Miri regression: empty-slice pointers are dangling, so the
+        // insertion-sort path must not offset them.
+        let mut empty: [(i32, u32); 0] = [];
+        let mut calls = 0usize;
+        pg_qsort(&mut empty, |_, _| {
+            calls += 1;
+            0
+        });
+        assert_eq!(calls, 0);
+        assert!(pg_qsort_arg(&mut empty, |_, _| {
+            calls += 1;
+            Ok::<i32, ()>(0)
+        })
+        .is_ok());
+        assert_eq!(calls, 0);
+        let mut checks = 0usize;
+        assert!(pg_qsort_interruptible(
+            &mut empty,
+            |_, _| {
+                calls += 1;
+                0
+            },
+            || {
+                checks += 1;
+                Ok::<(), ()>(())
+            },
+        )
+        .is_ok());
+        // The top-of-loop interrupt check is still performed once for n == 0.
+        assert_eq!(calls, 0);
+        assert_eq!(checks, 1);
+
+        let mut one = [(7i32, 0u32)];
+        pg_qsort(&mut one, |a, b| a.0 - b.0);
+        assert_eq!(one, [(7, 0)]);
+        assert!(pg_qsort_arg(&mut one, |a, b| Ok::<i32, ()>(a.0 - b.0)).is_ok());
+        assert_eq!(one, [(7, 0)]);
+        assert!(pg_qsort_interruptible(&mut one, |a, b| a.0 - b.0, || Ok::<(), ()>(())).is_ok());
+        assert_eq!(one, [(7, 0)]);
+    }
+
+    #[test]
     fn three_entry_points_agree_bit_exactly() {
         for case in cases() {
             let mut a = case.clone();
             let mut b = case.clone();
             let mut c = case.clone();
             pg_qsort(&mut a, |x, y| x.0 - y.0);
-            pg_qsort_arg(&mut b, |x, y| Ok::<i32, ()>(x.0 - y.0)).unwrap();
-            pg_qsort_interruptible(&mut c, |x, y| x.0 - y.0, || Ok::<(), ()>(())).unwrap();
+            assert!(pg_qsort_arg(&mut b, |x, y| Ok::<i32, ()>(x.0 - y.0)).is_ok());
+            assert!(pg_qsort_interruptible(&mut c, |x, y| x.0 - y.0, || Ok::<(), ()>(())).is_ok());
             assert_eq!(a, b);
             assert_eq!(a, c);
         }

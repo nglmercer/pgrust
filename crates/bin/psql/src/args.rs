@@ -246,9 +246,72 @@ mod tests {
 
     #[test]
     fn options_c_knows_come_back_for_main_to_judge() {
-        // -a / --csv are C psql options this port does not implement: main.rs refuses them.
         assert_eq!(run(&["-aA"]), Ok(vec![o("-a", None), o("-A", None)]));
+        assert_eq!(run(&["--echo-all"]), Ok(vec![o("--echo-all", None)]));
         assert_eq!(run(&["--csv"]), Ok(vec![o("--csv", None)]));
         assert_eq!(run(&["-?"]), Ok(vec![o("-?", None)]));
+    }
+
+    #[test]
+    fn pset_and_separator_option_forms() {
+        assert_eq!(
+            run(&["-P", "null=(null)", "-Pformat=csv", "-Pexpanded"]),
+            Ok(vec![
+                o("-P", Some("null=(null)")),
+                o("-P", Some("format=csv")),
+                o("-P", Some("expanded"))
+            ])
+        );
+        assert_eq!(
+            run(&["--pset=null=x", "--pset", "tuples_only=on"]),
+            Ok(vec![
+                o("--pset", Some("null=x")),
+                o("--pset", Some("tuples_only=on"))
+            ])
+        );
+        assert_eq!(
+            run(&[
+                "-F,",
+                "--field-separator=;",
+                "-R|",
+                "--record-separator=:",
+                "-z",
+                "-0",
+                "--field-separator-zero",
+                "--record-separator-zero",
+                "-o",
+                "out.txt",
+                "--output=out2.txt",
+                "-w",
+                "--no-password",
+                "-T",
+                "class=x",
+                "--table-attr=lr",
+                "-H",
+                "--html",
+                "-W",
+                "--password"
+            ]),
+            Ok(vec![
+                o("-F", Some(",")),
+                o("--field-separator", Some(";")),
+                o("-R", Some("|")),
+                o("--record-separator", Some(":")),
+                o("-z", None),
+                o("-0", None),
+                o("--field-separator-zero", None),
+                o("--record-separator-zero", None),
+                o("-o", Some("out.txt")),
+                o("--output", Some("out2.txt")),
+                o("-w", None),
+                o("--no-password", None),
+                o("-T", Some("class=x")),
+                o("--table-attr", Some("lr")),
+                o("-H", None),
+                o("--html", None),
+                o("-W", None),
+                o("--password", None)
+            ])
+        );
     }
 }

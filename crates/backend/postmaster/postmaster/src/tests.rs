@@ -396,6 +396,34 @@ mod b032 {
         with_pm(|pm| *pm = PostmasterState::new_for_tests());
     }
 
+    /// Serializes tests that chdir into a scratch directory so the relative
+    /// `postmaster.pid` path used by the lockfile code resolves to that
+    /// directory (and is restored on drop).
+    static PM_CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct ScratchCwd {
+        prev: std::path::PathBuf,
+        dir: std::path::PathBuf,
+    }
+
+    impl ScratchCwd {
+        fn enter(tag: &str) -> Self {
+            let prev = std::env::current_dir().unwrap();
+            let dir = std::env::temp_dir().join(format!("pgrust-pm-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::env::set_current_dir(&dir).unwrap();
+            Self { prev, dir }
+        }
+    }
+
+    impl Drop for ScratchCwd {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.prev);
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
     #[test]
     fn bgworker_start_time_gate_falls_through_like_c() {
         // postmaster.c:4180-4196 bgworker_should_start_now: PM_RUN falls
@@ -457,6 +485,11 @@ mod b032 {
             pm.conns_allowed = false;
             pm.start_worker_needed = false;
         });
+        // W102: the hot-standby readiness transition persists its postmaster.pid
+        // status line with the strict (FATAL-on-failure) updater.
+        let _cwd_lock = PM_CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _cwd = ScratchCwd::enter("hot-standby");
+        std::fs::write("postmaster.pid", "").unwrap();
         let was_under = init_small::globals::IsUnderPostmaster();
         init_small::globals::SetIsUnderPostmaster(true);
         pmsignal::SendPostmasterSignal(pmsignal::PMSignalReason::PMSIGNAL_BEGIN_HOT_STANDBY);
@@ -473,6 +506,68 @@ mod b032 {
             start_worker_needed,
             "entering hot standby must set StartWorkerNeeded (postmaster.c:3740)"
         );
+        fresh_pm();
+    }
+
+    // W102: when the readiness status write fails (here EISDIR via a directory
+    // at postmaster.pid; in the field EROFS/EIO from the read-only data dir),
+    // the postmaster must fail fast with FATAL instead of reporting ready on a
+    // server whose pid file cannot be updated. No readiness state is published.
+    #[test]
+    fn hot_standby_readiness_lockfile_failure_is_fatal() {
+        install_seams();
+        pmsignal::PMSignalShmemInit(8).unwrap();
+        pgstat::init_seams();
+        init_small::init_seams();
+        static PROC_EXIT: Once = Once::new();
+        PROC_EXIT.call_once(|| {
+            ipc_seams::proc_exit::set(|code, _pid| panic!("proc_exit({code})"));
+        });
+        fresh_pm();
+        with_pm(|pm| {
+            pm.pm_state = PMState::PM_RECOVERY;
+            pm.shutdown = NoShutdown;
+            pm.conns_allowed = false;
+            pm.start_worker_needed = false;
+        });
+        let _cwd_lock = PM_CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _cwd = ScratchCwd::enter("hot-standby-fail");
+        std::fs::create_dir("postmaster.pid").unwrap();
+
+        let was_under = init_small::globals::IsUnderPostmaster();
+        init_small::globals::SetIsUnderPostmaster(true);
+        pmsignal::SendPostmasterSignal(pmsignal::PMSignalReason::PMSIGNAL_BEGIN_HOT_STANDBY);
+        init_small::globals::SetIsUnderPostmaster(was_under);
+        PENDING_PM_PMSIGNAL.store(true, std::sync::atomic::Ordering::Release);
+
+        let logs = captured(|| {
+            let unwound = std::panic::catch_unwind(process_pm_pmsignal);
+            let payload = unwound.expect_err("strict postmaster.pid update must FATAL");
+            let msg = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .unwrap_or_default();
+            assert_eq!(msg, "proc_exit(1)");
+        });
+        assert!(
+            logs.iter().any(|e| {
+                e.level == types_error::FATAL
+                    && e.message
+                        .starts_with("could not open file \"postmaster.pid\": ")
+            }),
+            "expected FATAL lock-file report, got {:?}",
+            logs.iter()
+                .map(|e| (e.level, e.message.clone()))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !logs
+                .iter()
+                .any(|e| e.message.contains("ready to accept read-only connections")),
+            "must not announce readiness before persisting the status line"
+        );
+        assert_eq!(with_pm(|pm| pm.pm_state), PMState::PM_RECOVERY);
+        assert!(!with_pm(|pm| pm.conns_allowed));
         fresh_pm();
     }
 
@@ -1195,5 +1290,89 @@ fn bgworker_restart_wait_rounds_a_fractional_millisecond_up() {
     assert_eq!(
         bgworker_restart_wait_ms(1_000_000 + 61_000_000, 1_000_000),
         60_000
+    );
+}
+
+// W96: postmaster main-thread / supervisor top boundary classification and
+// process-abort behavior. The child-process arm proves a PANIC exit payload
+// ends in controlled SIGABRT with the elog hook installed and no Rust
+// `panicked at ... Box<dyn Any>` / double-panic diagnostic.
+#[test]
+fn process_panic_boundary_maps_exit_payloads_and_panics_to_abort() {
+    use types_error::PanicExitThread;
+    assert_eq!(
+        classify_process_panic(&PanicExitThread),
+        ProcessPanicAction::Abort
+    );
+    assert_eq!(
+        classify_process_panic(&::ipc::ProcExitThread { code: 0 }),
+        ProcessPanicAction::Exit(0)
+    );
+    assert_eq!(
+        classify_process_panic(&::ipc::ProcExitThread { code: 1 }),
+        ProcessPanicAction::Exit(1)
+    );
+    assert_eq!(
+        classify_process_panic(&::ipc::KilledBySignal {
+            signo: libc::SIGSEGV
+        }),
+        ProcessPanicAction::Abort
+    );
+    let structured = types_error::PgError::new(types_error::ERROR, "structured");
+    assert_eq!(
+        classify_process_panic(&structured),
+        ProcessPanicAction::ReportError
+    );
+    let plain: Box<dyn std::any::Any + Send> = Box::new("plain bug");
+    assert_eq!(
+        classify_process_panic(plain.as_ref()),
+        ProcessPanicAction::Abort,
+        "plain panic at the process top is C abort(), not exit 101"
+    );
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn process_panic_abort_is_silent_sigabrt_in_child() {
+    const CHILD: &str = "PGRUST_W96_PANIC_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        elog::install_panic_hook();
+        let payload =
+            std::panic::catch_unwind(|| std::panic::panic_any(types_error::PanicExitThread))
+                .expect_err("PanicExitThread must unwind");
+        finish_process_panic(payload);
+    }
+    let exe = std::env::current_exe().expect("test binary path");
+    let out = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "tests::process_panic_abort_is_silent_sigabrt_in_child",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .expect("spawn child test binary");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(
+            out.status.signal(),
+            Some(libc::SIGABRT),
+            "PANIC at the process top must be SIGABRT, got {:?}; stderr:\n{stderr}",
+            out.status
+        );
+    }
+    assert!(
+        !stderr.contains("panicked at"),
+        "PANIC exit payload must not print a Rust panic line: {stderr}"
+    );
+    assert!(
+        !stderr.contains("Box<dyn Any>"),
+        "PANIC exit payload must not print Box<dyn Any>: {stderr}"
+    );
+    assert!(
+        !stderr.contains("panicked while processing panic"),
+        "must not double-panic abort: {stderr}"
     );
 }

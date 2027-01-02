@@ -428,23 +428,26 @@ fn intern(f: Form) -> (u64, &'static Form) {
 
 thread_local! {
     /// The last id this thread resolved (a group's rows repeat one key type): no lock per row.
-    static LAST: core::cell::Cell<(u64, usize)> = const { core::cell::Cell::new((0, 0)) };
+    static LAST: core::cell::Cell<(u64, Option<&'static Form>)> =
+        const { core::cell::Cell::new((0, None)) };
 }
 
 /// The interned form of id `id` (any thread, no catalog); an error when no lowering in this process built it.
 pub fn by_id(id: u64) -> R<&'static Form> {
-    let (lid, lp) = LAST.with(core::cell::Cell::get);
-    if lid == id && lp != 0 {
-        // SAFETY: `lp` is an interned form's address: leaked, never freed or mutated
-        return Ok(unsafe { &*(lp as *const Form) });
+    let (lid, lf) = LAST.with(core::cell::Cell::get);
+    if lid == id {
+        if let Some(f) = lf {
+            return Ok(f);
+        }
     }
     let t = INTERNED.read().unwrap_or_else(|e| e.into_inner());
     let f = t.iter().find(|e| e.0 == id).map(|e| e.1).ok_or_else(|| {
         Box::new(PgError::error(format!(
+            // alloc: Cold
             "gravity: rep.hosted.hash: canonical form {id:#x} was not built in this process"
         )))
     })?; // alloc: Cold
-    LAST.with(|c| c.set((id, f as *const Form as usize)));
+    LAST.with(|c| c.set((id, Some(f))));
     Ok(f)
 }
 
@@ -663,7 +666,7 @@ fn bucket_build(typid: Oid, depth: u32) -> R<Option<Form>> {
                     len: t.typlen,
                     byval: t.typbyval,
                     align: align_of(t.typalign),
-                    kind: Kind::Range(Box::new(f)),
+                    kind: Kind::Range(Box::new(f)), // alloc: Cold
                 })), // alloc: Cold
                 Err(_) => Ok(None),
             }
@@ -679,7 +682,7 @@ fn bucket_build(typid: Oid, depth: u32) -> R<Option<Form>> {
                     len: t.typlen,
                     byval: t.typbyval,
                     align: align_of(t.typalign),
-                    kind: Kind::Array(Box::new(f)),
+                    kind: Kind::Array(Box::new(f)), // alloc: Cold
                 })), // alloc: Cold
                 None => Ok(None),
             }
@@ -810,12 +813,8 @@ fn varlena_at(v: &[u8], off: usize) -> R<(usize, usize)> {
         if b0 & 2 != 0 {
             return Err(bad("an inline varlena (a compressed one)"));
         }
-        let w = u32::from_le_bytes(
-            v.get(off..off + 4)
-                .ok_or_else(|| bad("a whole varlena"))?
-                .try_into()
-                .expect("4 bytes"),
-        );
+        let hdr = v.get(off..off + 4).ok_or_else(|| bad("a whole varlena"))?;
+        let w = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
         (off + 4, off + (w >> 2) as usize)
     };
     if end > v.len() || start > end {
@@ -829,12 +828,8 @@ fn varlena_at(v: &[u8], off: usize) -> R<(usize, usize)> {
 fn width(f: &Form, v: &[u8], off: usize) -> R<usize> {
     match f.len {
         -1 if compressed(v, off) => {
-            let w = u32::from_le_bytes(
-                v.get(off..off + 4)
-                    .ok_or_else(|| bad("a whole varlena"))?
-                    .try_into()
-                    .expect("4 bytes"),
-            );
+            let hdr = v.get(off..off + 4).ok_or_else(|| bad("a whole varlena"))?;
+            let w = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
             let n = (w >> 2) as usize;
             if n < 8 || off + n > v.len() {
                 return Err(bad("a whole varlena"));
@@ -866,7 +861,7 @@ fn decompressed(raw: &[u8]) -> R<Tmp> {
         };
         crate::ok(0)
     });
-    out.map_err(|e| e.expect("the detoast's error"))
+    out.map_err(|e| e.unwrap_or_else(|| bad("detoast failed without an error")))
 }
 
 /// Per-row temporaries of the walk (a container's flat form, a decompressed value, a rebuilt header): pooled per thread
@@ -1007,9 +1002,9 @@ fn leaf(l: Leaf, raw: &[u8], out: &mut Vec<u8>) -> R<()> {
         Leaf::Interval => {
             // interval_cmp_value: time + (month * 30 + day) * USECS_PER_DAY, 128 bits
             let r: &[u8; 16] = raw.try_into().map_err(|_| bad("an interval"))?;
-            let time = i64::from_le_bytes(r[0..8].try_into().expect("8 bytes")) as i128;
-            let day = i32::from_le_bytes(r[8..12].try_into().expect("4 bytes")) as i128;
-            let month = i32::from_le_bytes(r[12..16].try_into().expect("4 bytes")) as i128;
+            let time = i64::from_le_bytes([r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]]) as i128;
+            let day = i32::from_le_bytes([r[8], r[9], r[10], r[11]]) as i128;
+            let month = i32::from_le_bytes([r[12], r[13], r[14], r[15]]) as i128;
             out.extend_from_slice(&(time + (month * 30 + day) * 86_400_000_000).to_le_bytes());
         }
         Leaf::Numeric => {
@@ -1071,12 +1066,8 @@ fn jsonb(c: &[u8], at: usize, out: &mut Vec<u8>, depth: u32) -> R<()> {
         return Err(bad("a jsonb nested within 256 levels"));
     }
     let word = |i: usize| -> R<u32> {
-        Ok(u32::from_le_bytes(
-            c.get(i..i + 4)
-                .ok_or_else(|| bad("a whole jsonb"))?
-                .try_into()
-                .expect("4 bytes"),
-        ))
+        let b = c.get(i..i + 4).ok_or_else(|| bad("a whole jsonb"))?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     };
     let head = word(at)?;
     let count = (head & JB_CMASK) as usize;
@@ -1159,12 +1150,8 @@ fn part(f: &Form, v: &[u8], off: usize, out: &mut Vec<u8>) -> R<()> {
 /// its sign, the weight of its first nonzero digit (4 bytes) and the digits: `m6_num_fp`'s image bytes (kernels m6.rs), so a
 /// numeric key hashes alike through either arm.
 fn numeric(p: &[u8], out: &mut Vec<u8>) -> R<()> {
-    let h = u16::from_le_bytes(
-        p.get(0..2)
-            .ok_or_else(|| bad("a numeric"))?
-            .try_into()
-            .expect("2 bytes"),
-    );
+    let hdr = p.get(0..2).ok_or_else(|| bad("a numeric"))?;
+    let h = u16::from_le_bytes([hdr[0], hdr[1]]);
     let (neg, weight, digits) = match h & 0xC000 {
         0xC000 => {
             out.push(match h & 0xF000 {
@@ -1182,12 +1169,10 @@ fn numeric(p: &[u8], out: &mut Vec<u8>) -> R<()> {
         ),
         s => (
             s == 0x4000,
-            i16::from_le_bytes(
-                p.get(2..4)
-                    .ok_or_else(|| bad("a numeric"))?
-                    .try_into()
-                    .expect("2 bytes"),
-            ),
+            {
+                let b = p.get(2..4).ok_or_else(|| bad("a numeric"))?;
+                i16::from_le_bytes([b[0], b[1]])
+            },
             p.get(4..).unwrap_or(&[]),
         ),
     };
@@ -1197,7 +1182,9 @@ fn numeric(p: &[u8], out: &mut Vec<u8>) -> R<()> {
         out.push(0);
         return Ok(());
     };
-    let last = (0..n).rfind(|&i| digit(i) != 0).expect("a nonzero digit");
+    let Some(last) = (0..n).rfind(|&i| digit(i) != 0) else {
+        return Err(bad("a numeric"));
+    };
     let body = &digits[2 * first..2 * last + 2];
     out.push(1);
     out.push(neg as u8);
@@ -1213,12 +1200,8 @@ fn numeric(p: &[u8], out: &mut Vec<u8>) -> R<()> {
 /// the emit renders them back through `num_word`. Both lie outside int4, so neither meets a finite word, and their
 /// signed order is numeric's. A NaN or a fraction is no integral field's result, so it is an error.
 pub fn integral_word(p: &[u8]) -> R<i64> {
-    let h = u16::from_le_bytes(
-        p.get(0..2)
-            .ok_or_else(|| bad("a numeric"))?
-            .try_into()
-            .expect("2 bytes"),
-    );
+    let hdr = p.get(0..2).ok_or_else(|| bad("a numeric"))?;
+    let h = u16::from_le_bytes([hdr[0], hdr[1]]);
     match h & 0xF000 {
         0xD000 => return Ok(crate::agg_final::MANT_PINF),
         0xF000 => return Ok(crate::agg_final::MANT_NINF),
@@ -1229,7 +1212,7 @@ pub fn integral_word(p: &[u8]) -> R<i64> {
     numeric(p, &mut img)?;
     if img[0] == 1 {
         // the weight of the first nonzero digit less the digits after it: the last nonzero digit's weight
-        let first = i32::from_le_bytes(img[2..6].try_into().expect("4 bytes"));
+        let first = i32::from_le_bytes([img[2], img[3], img[4], img[5]]);
         if first - ((img.len() - 6) / 2) as i32 + 1 < 0 {
             return Err(bad("an integral extract's result (a fraction)"));
         }
@@ -1241,7 +1224,7 @@ pub fn integral_word(p: &[u8]) -> R<i64> {
     }
     let (neg, first) = (
         img[1] != 0,
-        i32::from_le_bytes(img[2..6].try_into().expect("4 bytes")),
+        i32::from_le_bytes([img[2], img[3], img[4], img[5]]),
     );
     let mut v: i128 = 0;
     for (k, d) in img[6..].as_chunks::<2>().0.iter().enumerate() {
@@ -1268,7 +1251,7 @@ pub fn integral_word(p: &[u8]) -> R<i64> {
 #[cold]
 fn int4_out_of_range() -> Box<PgError> {
     Box::new(
-        PgError::error("integer out of range".to_string())
+        PgError::error("integer out of range".to_string()) // alloc: Cold
             .with_sqlstate(types_error::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
     ) // alloc: Cold
 }
@@ -1279,7 +1262,7 @@ fn array(e: &Form, a: &[u8], out: &mut Vec<u8>) -> R<()> {
     let s = 4;
     let i32_at = |o: usize| {
         a.get(o..o + 4)
-            .map(|b| i32::from_le_bytes(b.try_into().expect("4 bytes")))
+            .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .ok_or_else(|| bad("an array"))
     };
     let (ndim, dataoffset) = (i32_at(s)?, i32_at(s + 4)?);
@@ -1329,7 +1312,7 @@ fn array(e: &Form, a: &[u8], out: &mut Vec<u8>) -> R<()> {
 fn oidvector(a: &[u8], out: &mut Vec<u8>) -> R<()> {
     let i32_at = |o: usize| {
         a.get(o..o + 4)
-            .map(|b| i32::from_le_bytes(b.try_into().expect("4 bytes")))
+            .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .ok_or_else(|| bad("an oidvector"))
     };
     let (ndim, dataoffset, elemtype) = (i32_at(4)?, i32_at(8)?, i32_at(12)? as u32);
@@ -1353,8 +1336,8 @@ fn record(cols: &[Form], t: &[u8], out: &mut Vec<u8>) -> R<()> {
     let (Some(&hoff), Some(m2), Some(m)) = (t.get(22), t.get(18..20), t.get(20..22)) else {
         return Err(bad("a composite datum"));
     };
-    let natts = (u16::from_le_bytes(m2.try_into().expect("2 bytes")) & 0x07FF) as usize;
-    let hasnull = u16::from_le_bytes(m.try_into().expect("2 bytes")) & 0x0001 != 0;
+    let natts = (u16::from_le_bytes([m2[0], m2[1]]) & 0x07FF) as usize;
+    let hasnull = u16::from_le_bytes([m[0], m[1]]) & 0x0001 != 0;
     let mut off = hoff as usize;
     for (i, c) in cols.iter().enumerate() {
         let null = i >= natts
@@ -1411,7 +1394,7 @@ const MULTIRANGE_ITEM_OFF_BIT: u32 = 0x8000_0000;
 fn multirange(sub: &Form, m: &[u8], out: &mut Vec<u8>) -> R<()> {
     let word = |o: usize| {
         m.get(o..o + 4)
-            .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .ok_or_else(|| bad("a multirange"))
     };
     let n = word(8)? as usize;
@@ -1664,20 +1647,21 @@ mod tests {
             len: -1,
             byval: false,
             align: 8,
-            kind: Kind::Record(vec![leafform(Leaf::Bytes, 4), leafform(Leaf::Varlena, -1)]),
+            kind: Kind::Record(vec![leafform(Leaf::Bytes, 4), leafform(Leaf::Varlena, -1)]), // alloc: Cold
         }; // alloc: Cold
         let anon = record_of(vec![leafform(Leaf::Bytes, 4), leafform(Leaf::Varlena, -1)]); // alloc: Cold
         assert_eq!(id_of(&anon), id_of(&named));
         assert_ne!(
             id_of(&anon),
             id_of(&record_of(vec![
+                // alloc: Cold
                 leafform(Leaf::Varlena, -1),
                 leafform(Leaf::Bytes, 4)
             ]))
         ); // alloc: Cold
         assert_ne!(
             id_of(&anon),
-            id_of(&record_of(vec![leafform(Leaf::Bytes, 4)]))
+            id_of(&record_of(vec![leafform(Leaf::Bytes, 4)])) // alloc: Cold
         ); // alloc: Cold
            // a heap tuple datum (HeapTupleHeader: t_infomask2 at 18, t_infomask at 20, t_hoff at 22, the null bitmap at 23)
         let tuple = |a: Option<i32>, b: &[u8]| {
@@ -1714,13 +1698,13 @@ mod tests {
             len: -1,
             byval: false,
             align: 8,
-            kind: Kind::Record(vec![leafform(Leaf::Bytes, 4)]),
+            kind: Kind::Record(vec![leafform(Leaf::Bytes, 4)]), // alloc: Cold
         }); // alloc: Cold
         let (ib, b) = intern(Form {
             len: -1,
             byval: false,
             align: 8,
-            kind: Kind::Record(vec![leafform(Leaf::Bytes, 4)]),
+            kind: Kind::Record(vec![leafform(Leaf::Bytes, 4)]), // alloc: Cold
         }); // alloc: Cold
         assert!(
             core::ptr::eq(a, b) && ia == ib,
@@ -1731,12 +1715,12 @@ mod tests {
             len: -1,
             byval: false,
             align: 8,
-            kind: Kind::Record(vec![leafform(Leaf::Bytes, 4), leafform(Leaf::Varlena, -1)]),
+            kind: Kind::Record(vec![leafform(Leaf::Bytes, 4), leafform(Leaf::Varlena, -1)]), // alloc: Cold
         }); // alloc: Cold
         assert_ne!(ia, ic);
         assert_eq!(
             by_id(ia).unwrap().kind,
-            Kind::Record(vec![leafform(Leaf::Bytes, 4)])
+            Kind::Record(vec![leafform(Leaf::Bytes, 4)]) // alloc: Cold
         ); // alloc: Cold
            // a pool worker's thread resolves it with no catalog; an id no lowering built is an error, not a catalog read
         let got = std::thread::spawn(move || {
@@ -1765,7 +1749,7 @@ mod tests {
             len: -1,
             byval: false,
             align: 8,
-            kind: Kind::Record(vec![leafform(a, alen), leafform(Leaf::Varlena, -1)]),
+            kind: Kind::Record(vec![leafform(a, alen), leafform(Leaf::Varlena, -1)]), // alloc: Cold
         }; // alloc: Cold
            // DROP + CREATE TYPE m6cd: (a int, b text) -> (a numeric, b text)
         let (int_id, int_f) = intern(rec(Leaf::Bytes, 4));
@@ -1990,7 +1974,7 @@ mod tests {
             len: -1,
             byval: false,
             align: 4,
-            kind: Kind::Array(Box::new(leafform(Leaf::Bytes, 4))),
+            kind: Kind::Array(Box::new(leafform(Leaf::Bytes, 4))), // alloc: Cold
         }; // alloc: Cold
            // int4[] {7, 8}, lower bound 1: no bitmap (dataoffset 0, data at ARR_OVERHEAD_NONULLS = MAXALIGN(16 + 8) = 24 from the
            // varlena's start, payload byte 20)
@@ -2069,7 +2053,7 @@ mod tests {
             len: -1,
             byval: false,
             align: 4,
-            kind: Kind::Multirange(Box::new(leafform(Leaf::Bytes, 4))),
+            kind: Kind::Multirange(Box::new(leafform(Leaf::Bytes, 4))), // alloc: Cold
         } // alloc: Cold
     }
 
@@ -2133,19 +2117,21 @@ mod tests {
         assert!(int4mr_form().holds_multirange()); // alloc: Cold
         assert!(boxed(Kind::Array(Box::new(int4mr_form()))).holds_multirange()); // alloc: Cold
         assert!(
-            boxed(Kind::Record(vec![leafform(Leaf::Bytes, 4), int4mr_form()])).holds_multirange()
+            boxed(Kind::Record(vec![leafform(Leaf::Bytes, 4), int4mr_form()])).holds_multirange() // alloc: Cold
         ); // alloc: Cold
         assert!(boxed(Kind::Range(Box::new(int4mr_form()))).holds_multirange()); // alloc: Cold
                                                                                  // does not apply: a leaf, an array, a composite and a range with no multirange (trunk's keys)
         assert!(!leafform(Leaf::Varlena, -1).holds_multirange());
         assert!(!boxed(Kind::Array(Box::new(leafform(Leaf::Bytes, 4)))).holds_multirange()); // alloc: Cold
         assert!(!boxed(Kind::Record(vec![
+            // alloc: Cold
             leafform(Leaf::Bytes, 4),
             leafform(Leaf::Varlena, -1)
         ]))
         .holds_multirange()); // alloc: Cold
         assert!(
             !boxed(Kind::Range(Box::new(boxed(Kind::Record(vec![leafform(
+                // alloc: Cold
                 Leaf::Numeric,
                 -1
             )])))))
@@ -2211,7 +2197,7 @@ mod tests {
             len: -1,
             byval: false,
             align: 4,
-            kind: Kind::Multirange(Box::new(leafform(Leaf::Bytes, 8))),
+            kind: Kind::Multirange(Box::new(leafform(Leaf::Bytes, 8))), // alloc: Cold
         }; // alloc: Cold
         let big = 1i64 << 40;
         for n in 2..=9usize {
@@ -2310,7 +2296,7 @@ mod tests {
             len: -1,
             byval: false,
             align: 8,
-            kind: Kind::Record(vec![leafform(Leaf::Varlena, -1), leafform(Leaf::Bytes, 4)]),
+            kind: Kind::Record(vec![leafform(Leaf::Varlena, -1), leafform(Leaf::Bytes, 4)]), // alloc: Cold
         }; // alloc: Cold
         let text: Vec<u8> = b"ab"
             .iter()
@@ -2339,7 +2325,7 @@ mod tests {
             len: -1,
             byval: false,
             align: 8,
-            kind: Kind::Range(Box::new(f)),
+            kind: Kind::Range(Box::new(f)), // alloc: Cold
         }; // alloc: Cold
         let range = |a: &[u8], b: &[u8]| {
             let mut p = 3905u32.to_le_bytes().to_vec(); // the range type's oid (not read)

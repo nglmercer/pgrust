@@ -1,0 +1,1930 @@
+name: Release
+
+# Release workflow scaffold (W12).
+#
+# Trigger:
+#   - push of a version tag `v*` (e.g. v0.4-beta, v0.4.0-rc.1, v0.4.0)
+#   - manual workflow_dispatch *from a tag ref*: select the tag in the
+#     "Use workflow from" selector. The tag must exist and point at HEAD;
+#     dispatching from a branch fails the preflight on purpose.
+#
+# What this scaffold does:
+#   - preflight: validates the tag/commit, clean checkout, script syntax,
+#     and the offline proofs manifest lint
+#   - supply-chain: pinned cargo-deny 0.22.3 against deny.toml (added by W4;
+#     must be merged) plus pinned cargo-audit 0.23.0 against Cargo.lock, both
+#     fail closed. A required CycloneDX source-SBOM step (validated generator
+#     scripts/release/generate_sbom.sh, W76) runs for every release tag,
+#     validates JSON/metadata/components against Cargo.lock, and uploads the
+#     `source-sbom` workflow artifact (W93; vars.ENABLE_SBOM is no longer
+#     consulted). The scheduled weekly audit is
+#     .github/workflows/supply-chain.yml.
+#   - build matrix: Linux x86_64, Linux aarch64, macOS arm64.
+#     * Linux jobs build inside the digest-pinned Debian 12 container
+#       rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663
+#       (glibc 2.36, matching W57's max required symbol GLIBC_2.34 floor)
+#       and install the exact pinned Rust 1.96.0 toolchain per
+#       rust-toolchain.toml. A fail-closed check rejects any binary that
+#       needs a GLIBC symbol newer than 2.34.
+#     * macOS arm64 builds natively on macos-15 (Apple Silicon).
+#     * All jobs build the dist profile, main_main/full, producing binaries
+#       postgres + initdb + psql + pg_controldata + pg_checksums +
+#       pg_waldump and the staged share tree.
+#   - packages each target with scripts/release/build_release.sh
+#     (tarball + .sha256 + BUILD_INFO.json + SHA256SUMS), including the W260
+#     operator payload (scripts/ops/, deploy/, docs/runbooks/); official
+#     PostgreSQL 18 tools remain a separate install
+#   - smoke-tests the unpacked tarball: layout, operator payload/preflight,
+#     SHA256SUMS, --version/--help checks (including pg_controldata,
+#     pg_checksums and pg_waldump on the fresh cluster), then a disposable
+#     initdb + server start + psql SELECT version() and SQL/columnar checks
+#     with cleanup (Linux runs as unprivileged pgrust inside the container
+#     because the server refuses root)
+#   - attest: downloads platform artifacts + `source-sbom`, runs
+#     scripts/release/assemble_release_assets.sh to fail-closed validate
+#     tarballs/sidecars/BUILD_INFO.json/SBOM and write aggregate SHA256SUMS +
+#     MANIFEST.txt (SBOM hash/metadata included), then generates SLSA build
+#     provenance attestations for tarballs, sidecars, BUILD_INFO.json, SBOM,
+#     SHA256SUMS and MANIFEST.txt with pinned
+#     actions/attest-build-provenance (id-token: write + attestations: write
+#     only in this job) and uploads the `release-bundle` artifact (W93)
+#   - release: downloads `release-bundle`, re-verifies the deterministic
+#     manifest/checksums/SBOM and verifies every provenance attestation with
+#     `gh attestation verify` (fail closed), then creates a DRAFT GitHub
+#     Release with tarballs, sidecars, BUILD_INFO.json, the source SBOM,
+#     aggregate SHA256SUMS, and MANIFEST.txt
+#   - container release path (W213; owner-gated, disabled by default):
+#     `container-release-plan` evaluates `vars.ENABLE_CONTAINER_RELEASE ==
+#     'true'` plus explicit registry/sign-mode vars, registry/cosign secrets,
+#     and runner tools (fail closed when enabled but misconfigured). When
+#     disabled it records a skip notice and builds nothing. When enabled,
+#     `container-build` (Linux x86_64 + aarch64 matrix) packages the already
+#     built/validated release tarballs with
+#     `scripts/release/build_container_image.sh` (digest-pinned
+#     `postgres@sha256:5bf055c7...` base, reproducible OCI archive), generates
+#     and validates a CycloneDX container SBOM with
+#     `scripts/release/generate_container_sbom.sh` (digest-pinned syft
+#     1.58.0), and uploads per-arch `container-image-<platform>` artifacts.
+#     `container-release` (only enabled by the owner gate) installs
+#     checksum-verified cosign 2.4.1, logs in with `--password-stdin`,
+#     refuses to overwrite existing destination tags (immutable tags),
+#     pushes per-arch `v<version>-amd64` / `v<version>-arm64` images (never
+#     `latest`; no combined multi-arch index), resolves the immutable
+#     `registry/repo@sha256:...` digest, signs + imports the CycloneDX SBOM
+#     attestation with `scripts/release/sign_container_image.sh` (keyless
+#     GitHub OIDC or base64 key secrets; key material only written to a
+#     0600 temp file and never echoed), verifies with
+#     `scripts/release/verify_container_image_signature.sh`, and uploads
+#     `container-release-evidence` (report JSON, SBOMs, image metadata,
+#     sign/verify logs, step summary). Hosted execution requires owner
+#     registry credentials/approval; no hosted container push/sign/verify has
+#     been claimed or executed yet.
+#
+# What is NOT implemented yet (TODO / BLOCKING — do not fake):
+#   - hosted tag-run validation of this workflow (including the SBOM +
+#     attestation jobs, the owner-gated container release jobs, and macOS
+#     Developer ID signing/notarization): configs/scripts are locally
+#     validated only; a real draft hosted run must pass and be recorded before
+#     GA
+#   - macOS Developer ID signing + notarization execution: the signing/
+#     notarization automation is wired via scripts/release/sign_macos.sh and
+#     notarize_macos.sh (locally tested with offline shims + ad-hoc codesign;
+#     no Apple credentials exercised). Requires Apple secrets; when absent,
+#     prerelease artifacts remain ad-hoc signed with a warning and
+#     non-prerelease tags fail closed (see README Gatekeeper note)
+#   - container release execution against a real owner-approved registry:
+#     the workflow path, gate, SBOM/signing/verification commands, and
+#     artifact/report wiring are locally validated offline only. Registry
+#     credentials, keyless Fulcio/Rekor or cosign key secrets, owner
+#     approval, and GitHub Actions being enabled on the repo are still
+#     owner/credential blockers; no hosted push/signature/attestation has
+#     been produced. The release job does not attach container digests to
+#     the draft release automatically; operators record the uploaded
+#     container-release evidence per docs/release/process.md §8.
+#   - tuned/PGO artifacts (linux-x86_64-znver3, linux-aarch64-neoverse-v2) and
+#     macOS x86_64/universal: README lists them for v0.4-beta, but the PGO
+#     builder scripts referenced by benchmarks/pgo/README.md are not present
+#     in this checkout
+#   - glibc floor validation for Linux x86_64 is wired into the workflow but
+#     locally only aarch64 has been measured (max GLIBC_2.34 in Debian 12);
+#     the hosted release workflow has not been executed yet. See
+#     docs/release/process.md and docs/release/release-artifact-validation.md.
+#
+# Policies: never move/delete a published tag; artifacts are immutable; publish
+# the draft only after RELEASE_CHECKLIST.md passes. No credentials are faked in
+# this scaffold. See docs/release/process.md and docs/release/supply-chain.md.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: "Create the GitHub Release as a draft (recommended)"
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RELEASE_OUT_DIR: target/release-artifacts
+
+jobs:
+  preflight:
+    name: release preflight (tag, clean tree, metadata)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      commit: ${{ steps.meta.outputs.commit }}
+      short_commit: ${{ steps.meta.outputs.short_commit }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      draft: ${{ steps.meta.outputs.draft }}
+      source_date_epoch: ${{ steps.meta.outputs.source_date_epoch }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: Validate tag, clean tree, and release metadata
+        id: meta
+        env:
+          INPUT_DRAFT: ${{ github.event.inputs.draft }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          case "$TAG" in
+            v[0-9]*) ;;
+            *)
+              echo "::error title=Invalid release ref::Expected a tag ref v<version>, got '$TAG'. Dispatch this workflow from a tag ref, or push a v* tag." >&2
+              exit 1
+              ;;
+          esac
+          VERSION="${TAG#v}"
+          case "$VERSION" in
+            ''|*[!0-9A-Za-z._+-]*)
+              echo "::error title=Invalid version::Tag '$TAG' does not contain a SemVer-like version token." >&2
+              exit 1
+              ;;
+          esac
+          HEAD_SHA="$(git rev-parse HEAD)"
+          if ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "::error title=Tag not found::Tag '$TAG' does not exist in this checkout; create and push the tag first." >&2
+            exit 1
+          fi
+          TAG_SHA="$(git rev-parse "refs/tags/$TAG^{commit}")"
+          if [ "$TAG_SHA" != "$HEAD_SHA" ]; then
+            echo "::error title=Tag mismatch::Tag '$TAG' points to $TAG_SHA, not checked-out HEAD $HEAD_SHA." >&2
+            exit 1
+          fi
+          if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
+            echo "::error title=Dirty checkout::Release builds must start from a clean checkout." >&2
+            git status --short >&2
+            exit 1
+          fi
+          DRAFT="${INPUT_DRAFT:-true}"
+          case "$DRAFT" in
+            true|false) ;;
+            *)
+              echo "::error title=Invalid draft input::Expected true or false, got '$DRAFT'." >&2
+              exit 1
+              ;;
+          esac
+          PRERELEASE=false
+          case "$VERSION" in
+            *-*) PRERELEASE=true ;;
+          esac
+          SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+          SHORT_COMMIT="$(git rev-parse --short=7 HEAD)"
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+            echo "commit=$HEAD_SHA"
+            echo "short_commit=$SHORT_COMMIT"
+            echo "prerelease=$PRERELEASE"
+            echo "draft=$DRAFT"
+            echo "source_date_epoch=$SOURCE_DATE_EPOCH"
+          } >> "$GITHUB_OUTPUT"
+          echo "Release $TAG (version $VERSION, commit $HEAD_SHA, prerelease=$PRERELEASE, draft=$DRAFT)"
+      - name: Validate release packaging script syntax and offline tests
+        run: |
+          bash -n scripts/release/build_release.sh scripts/release/test_build_release.sh
+          scripts/release/build_release.sh --help >/dev/null
+          scripts/release/test_build_release.sh
+      - name: Proofs manifest lint (offline, fast W1 gate)
+        run: scripts/ci/verify-all.sh --lane proofs-manifest
+      - name: Release gate reminder (BLOCKING TODO for GA)
+        run: |
+          # TODO(release-eng)/BLOCKING for GA: require full W1 release-gate
+          # evidence for this commit (ci.yml, nightly.yml, release-gate proofs,
+          # live crash-sim/fuzz drills, sanitizers) before publishing a
+          # non-prerelease release. The nightly workflow records known gaps
+          # (proofs-ledger failure, isolation-overlay offline lane data-only, full proofs and
+          # live modes not wired) as warnings; this scaffold does not treat
+          # those as green evidence. See docs/release/process.md.
+          echo "::notice title=Release gates::Prerelease (beta) may proceed with documented waivers; GA is blocked until W1 release gates are wired and green."
+
+  supply-chain:
+    name: supply-chain audit (cargo-deny + cargo-audit + source SBOM)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    needs: preflight
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
+      - name: Ensure C toolchain/OpenSSL headers for cargo install
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libssl-dev
+      - name: Verify deny.toml is present (W4)
+        run: |
+          if [ ! -f deny.toml ]; then
+            echo "::error title=deny.toml missing::W4 adds deny.toml; merge W4 before enabling the release workflow." >&2
+            exit 1
+          fi
+      - name: Install pinned cargo-deny (0.22.3, per deny.toml)
+        run: cargo install --locked cargo-deny --version 0.22.3
+      - name: Verify cargo-deny version (fail closed)
+        run: |
+          set -euo pipefail
+          version="$(cargo deny --version)"
+          echo "$version"
+          case "$version" in
+            *0.22.3*) ;;
+            *)
+              echo "::error title=cargo-deny version mismatch::expected 0.22.3, got: $version" >&2
+              exit 1
+              ;;
+          esac
+      - name: cargo-deny check (advisories, bans, licenses, sources)
+        run: cargo deny check advisories bans licenses sources
+      - name: Install pinned cargo-audit (0.23.0, RustSec)
+        run: cargo install --locked cargo-audit --version 0.23.0
+      - name: Verify cargo-audit version (fail closed)
+        run: |
+          set -euo pipefail
+          version="$(cargo audit --version)"
+          echo "$version"
+          case "$version" in
+            *0.23.0*) ;;
+            *)
+              echo "::error title=cargo-audit version mismatch::expected 0.23.0, got: $version" >&2
+              exit 1
+              ;;
+          esac
+      - name: cargo-audit (Cargo.lock vs RustSec advisory DB)
+        run: cargo audit
+      - name: "Required: CycloneDX source SBOM (fail closed; attached to draft release)"
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          SOURCE_DATE_EPOCH: ${{ needs.preflight.outputs.source_date_epoch }}
+        run: |
+          set -euo pipefail
+          # Validated generation path (W76, docs/release/sbom-validation.md):
+          # cargo-cyclonedx 0.5.10 emits one SBOM per workspace member and
+          # appends ".json" to --override-filename. The script runs it in a
+          # throwaway copy, copies the main_main/full SBOM with the expected
+          # filename, and validates JSON/metadata/components against Cargo.lock.
+          # W93 promoted this from the optional vars.ENABLE_SBOM artifact step
+          # to a required, fail-closed release input: the release job consumes
+          # the `source-sbom` artifact, validates its SHA-256, lists it in
+          # SHA256SUMS/MANIFEST.txt, attests it, and attaches it to the draft
+          # release. vars.ENABLE_SBOM is no longer consulted.
+          cargo install --locked cargo-cyclonedx --version 0.5.10
+          version_out="$(cargo cyclonedx --version)"
+          echo "$version_out"
+          case "$version_out" in
+            *0.5.10*) ;;
+            *)
+              echo "::error title=cargo-cyclonedx version mismatch::expected 0.5.10, got: $version_out" >&2
+              exit 1
+              ;;
+          esac
+          sbom="target/sbom/pgrust-${VERSION}-source.cdx.json"
+          scripts/release/generate_sbom.sh \
+            --mode cargo-cyclonedx \
+            --local \
+            --repo "$GITHUB_WORKSPACE" \
+            --version "$VERSION" \
+            --source-date-epoch "$SOURCE_DATE_EPOCH" \
+            --output "$sbom"
+          test -s "$sbom"
+          hash="$(sha256sum "$sbom" | awk '{print $1}')"
+          echo "source SBOM: $sbom"
+          echo "SHA256: $hash"
+          {
+            echo "### Source SBOM"
+            echo "- artifact: \`source-sbom\`"
+            echo "- file: \`pgrust-${VERSION}-source.cdx.json\`"
+            echo "- sha256: \`$hash\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload source SBOM workflow artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: source-sbom
+          path: target/sbom/pgrust-${{ needs.preflight.outputs.version }}-source.cdx.json
+          if-no-files-found: error
+          retention-days: 14
+
+  build-linux:
+    name: build + package (Linux ${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    # Digest-pinned Debian 12 image validated by W57 (glibc 2.36; binaries
+    # max out at GLIBC_2.34). The image ships a newer rustc; the next step
+    # installs the exact pinned 1.96.0 toolchain from rust-toolchain.toml.
+    container:
+      image: rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 360
+    needs: preflight
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux x86_64/aarch64 are the baseline Linux release matrix. The
+          # arm64 runner label requires GitHub-hosted arm64 runners (public
+          # repos) or a matching self-hosted runner.
+          - platform: linux-x86_64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - platform: linux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    env:
+      TARGET: ${{ matrix.target }}
+      PLATFORM: ${{ matrix.platform }}
+      VERSION: ${{ needs.preflight.outputs.version }}
+      COMMIT: ${{ needs.preflight.outputs.commit }}
+      SOURCE_DATE_EPOCH: ${{ needs.preflight.outputs.source_date_epoch }}
+      PGRUST_BUILD_ID: ${{ needs.preflight.outputs.short_commit }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: Install system dependencies (Debian 12 container)
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            git \
+            libre2-dev \
+            perl \
+            pkg-config
+          rm -rf /var/lib/apt/lists/*
+      - name: Install pinned Rust 1.96.0 toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.96.0 --profile minimal --component rustfmt,clippy
+          rustup default 1.96.0
+          cat /etc/os-release
+          ldd --version | sed -n '1p'
+          rustc --version
+          cargo --version
+          case "$(rustc --version)" in
+            "rustc 1.96.0 "*) ;;
+            *)
+              echo "::error title=Rust toolchain mismatch::expected rustc 1.96.0, got $(rustc --version)" >&2
+              exit 1
+              ;;
+          esac
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: release-${{ matrix.platform }}
+      - name: Build release binaries (dist profile, main_main/full)
+        run: |
+          # Heavy fat-LTO build (~943 workspace members). Built in the pinned
+          # Debian 12 container so the artifact glibc floor matches README
+          # (2.34+). psql is the Rust client in crates/bin/psql,
+          # pg_controldata is the read-only control-file/CRC CLI in
+          # crates/bin/pg_controldata, pg_checksums is the offline page
+          # checksum CLI in crates/bin/pg_checksums, and pg_waldump is the
+          # offline read-only WAL decode/statistics CLI in crates/bin/pg_waldump;
+          # the tarball contract is
+          # bin/{postgres,initdb,psql,pg_controldata,pg_checksums,pg_waldump}
+          # + bin/share/.
+          CARGO_INCREMENTAL=0 TZ=UTC LC_ALL=C cargo build \
+            --profile dist \
+            --locked \
+            --target "$TARGET" \
+            -p main_main -p initdb -p psql -p pg_controldata_cli \
+            -p pg_checksums_cli -p pg_waldump_cli \
+            --features main_main/full
+      - name: Verify built binaries and staged share tree
+        run: |
+          set -euo pipefail
+          BIN_DIR="target/$TARGET/dist"
+          test -x "$BIN_DIR/postgres"
+          test -x "$BIN_DIR/initdb"
+          test -x "$BIN_DIR/psql"
+          test -x "$BIN_DIR/pg_controldata"
+          test -x "$BIN_DIR/pg_checksums"
+          test -x "$BIN_DIR/pg_waldump"
+          test -f "$BIN_DIR/share/postgres.bki"
+          test -d "$BIN_DIR/share/timezone"
+          test -d "$BIN_DIR/share/extension"
+          "$BIN_DIR/postgres" --version
+          "$BIN_DIR/initdb" --version
+          "$BIN_DIR/psql" --version
+          "$BIN_DIR/pg_controldata" --version
+          "$BIN_DIR/pg_controldata" --help >/dev/null
+          "$BIN_DIR/pg_checksums" --version
+          "$BIN_DIR/pg_checksums" --help >/dev/null
+          "$BIN_DIR/pg_waldump" --version
+          "$BIN_DIR/pg_waldump" --help >/dev/null
+      - name: Verify Linux glibc symbol floor (max GLIBC_2.34)
+        run: |
+          set -euo pipefail
+          BIN_DIR="target/$TARGET/dist"
+          for bin in postgres initdb psql pg_controldata pg_checksums pg_waldump; do
+            versions="$(objdump -T "$BIN_DIR/$bin" \
+              | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' \
+              | sed 's/^GLIBC_//' \
+              | sort -Vu || true)"
+            max="$(printf '%s\n' "$versions" | tail -n 1)"
+            if [ -z "$max" ]; then
+              echo "::error title=glibc symbol check failed::no GLIBC symbol versions found in $bin" >&2
+              exit 1
+            fi
+            highest="$(printf '%s\n%s\n' "$max" "2.34" | sort -V | tail -n 1)"
+            echo "$bin max GLIBC_$max"
+            if [ "$highest" != "2.34" ]; then
+              echo "::error title=glibc floor exceeded::$bin requires GLIBC_$max (README promises glibc 2.34+)" >&2
+              exit 1
+            fi
+          done
+      - name: Package release tarball, checksums, and build metadata
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          RUSTC_VERSION="$(rustc --version)"
+          CARGO_VERSION="$(cargo --version)"
+          scripts/release/build_release.sh \
+            --version "$VERSION" \
+            --commit "$COMMIT" \
+            --target "$TARGET" \
+            --platform "$PLATFORM" \
+            --bin-dir "target/$TARGET/dist" \
+            --share-dir "target/$TARGET/dist/share" \
+            --out-dir "$RELEASE_OUT_DIR" \
+            --profile dist \
+            --features main_main/full \
+            --source-date-epoch "$SOURCE_DATE_EPOCH" \
+            --rustc "$RUSTC_VERSION" \
+            --cargo "$CARGO_VERSION"
+      - name: Smoke-test packaged tarball (layout + checksums + live SQL/columnar)
+        shell: bash
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          TARBALL="$PWD/$RELEASE_OUT_DIR/pgrust-${VERSION}-${PLATFORM}.tar.gz"
+          test -f "$TARBALL"
+          if [ "$(id -u)" = "0" ]; then
+            SMOKE_SCRIPT_DIR=/tmp
+          else
+            SMOKE_SCRIPT_DIR="${TMPDIR:-/tmp}"
+          fi
+          SMOKE_SCRIPT="$(mktemp "${SMOKE_SCRIPT_DIR}/pgrust-smoke-script.XXXXXX")"
+          trap 'rm -f "$SMOKE_SCRIPT"' EXIT
+          cat > "$SMOKE_SCRIPT" <<'SMOKE_SCRIPT_EOF'
+          set -euo pipefail
+          TARBALL="${TARBALL:?TARBALL is required}"
+          VERSION="${VERSION:?VERSION is required}"
+          PLATFORM="${PLATFORM:?PLATFORM is required}"
+          PGRUST_BUILD_ID="${PGRUST_BUILD_ID:-}"
+          SHAFILE="${TARBALL}.sha256"
+          test -f "$TARBALL"
+          test -f "$SHAFILE"
+          (
+            cd "$(dirname "$TARBALL")"
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum -c "$(basename "$SHAFILE")"
+            else
+              shasum -a 256 -c "$(basename "$SHAFILE")"
+            fi
+          )
+          SMOKE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pgrust-smoke.XXXXXX")"
+          SERVER_PID=""
+          cleanup() {
+            if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
+              kill -INT "$SERVER_PID" 2>/dev/null || true
+              for _ in $(seq 1 60); do
+                kill -0 "$SERVER_PID" 2>/dev/null || break
+                sleep 0.5
+              done
+              if kill -0 "$SERVER_PID" 2>/dev/null; then
+                kill -TERM "$SERVER_PID" 2>/dev/null || true
+              fi
+              wait "$SERVER_PID" 2>/dev/null || true
+            fi
+            rm -rf "$SMOKE_DIR"
+          }
+          trap cleanup EXIT
+          tar -xzf "$TARBALL" -C "$SMOKE_DIR"
+          ROOT="$(cd "$SMOKE_DIR/pgrust-${VERSION}-${PLATFORM}" && pwd -P)"
+          test -f "$ROOT/README.md"
+          test -f "$ROOT/LICENSE"
+          test -f "$ROOT/NOTICE"
+          test -f "$ROOT/BUILD_INFO.json"
+          test -f "$ROOT/SHA256SUMS"
+          test -f "$ROOT/bin/share/postgres.bki"
+          test -d "$ROOT/bin/share/timezone"
+          grep -Fq '"binaries": ["postgres", "initdb", "psql", "pg_controldata", "pg_checksums", "pg_waldump"]' "$ROOT/BUILD_INFO.json"
+          grep -Fq '"payload_dirs": ["deploy", "docs/runbooks", "scripts/ops"]' "$ROOT/BUILD_INFO.json"
+          grep -Fq '"layout": "bin/{postgres,initdb,psql,pg_controldata,pg_checksums,pg_waldump,share/}, deploy/, docs/runbooks/, scripts/ops/"' "$ROOT/BUILD_INFO.json"
+          test -d "$ROOT/scripts/ops"
+          test -x "$ROOT/scripts/ops/single_node_preflight.sh"
+          test -x "$ROOT/scripts/ops/test_single_node_preflight.sh"
+          test -f "$ROOT/deploy/systemd/pgrust.service"
+          test -f "$ROOT/deploy/systemd/pgrust.env.example"
+          test -f "$ROOT/deploy/backup/pgrust-backup.service"
+          test -f "$ROOT/deploy/backup/pgrust-backup.timer"
+          test -f "$ROOT/deploy/backup/pgrust-backup.env.example"
+          test -f "$ROOT/docs/runbooks/operations.md"
+          test -f "$ROOT/docs/runbooks/backup-restore-pitr.md"
+          test ! -e "$ROOT/bin/pg_dump"
+          test ! -e "$ROOT/bin/pg_dumpall"
+          test ! -e "$ROOT/bin/pg_restore"
+          test ! -e "$ROOT/bin/pg_basebackup"
+          test ! -e "$ROOT/bin/pg_verifybackup"
+          (
+            cd "$ROOT"
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum -c SHA256SUMS
+            else
+              shasum -a 256 -c SHA256SUMS
+            fi
+          )
+          grep -q '  scripts/ops/single_node_preflight.sh$' "$ROOT/SHA256SUMS"
+          grep -q '  scripts/ops/test_single_node_preflight.sh$' "$ROOT/SHA256SUMS"
+          grep -q '  deploy/systemd/pgrust.service$' "$ROOT/SHA256SUMS"
+          grep -q '  deploy/backup/pgrust-backup.service$' "$ROOT/SHA256SUMS"
+          grep -q '  docs/runbooks/operations.md$' "$ROOT/SHA256SUMS"
+          grep -q '  docs/runbooks/backup-restore-pitr.md$' "$ROOT/SHA256SUMS"
+          "$ROOT/scripts/ops/single_node_preflight.sh" --help >/dev/null
+          PREFLIGHT_JSON="$SMOKE_DIR/preflight.json"
+          preflight_rc=0
+          "$ROOT/scripts/ops/single_node_preflight.sh" --json \
+            --pgrust-dir "$SMOKE_DIR/missing-pgrust-tree" \
+            >"$PREFLIGHT_JSON" 2>"$SMOKE_DIR/preflight.err" || preflight_rc=$?
+          if [ "$preflight_rc" -ne 1 ]; then
+            cat "$SMOKE_DIR/preflight.err" >&2
+            echo "single_node_preflight.sh --json expected exit 1 for missing pgrust tree, got $preflight_rc" >&2
+            exit 1
+          fi
+          grep -Fq '"tool": "single_node_preflight.sh"' "$PREFLIGHT_JSON"
+          grep -Fq "\"deploy_dir\": \"$ROOT/deploy\"" "$PREFLIGHT_JSON"
+          unset PGRUST_PGSHAREDIR PGRUST_TZDIR
+          "$ROOT/bin/postgres" --version
+          "$ROOT/bin/initdb" --version
+          "$ROOT/bin/psql" --version
+          "$ROOT/bin/pg_controldata" --version
+          "$ROOT/bin/pg_controldata" --help >/dev/null
+          "$ROOT/bin/pg_checksums" --version
+          "$ROOT/bin/pg_checksums" --help >/dev/null
+          "$ROOT/bin/pg_waldump" --version
+          "$ROOT/bin/pg_waldump" --help >/dev/null
+          mkdir -p "$SMOKE_DIR/data" "$SMOKE_DIR/socket"
+          (
+            ulimit -s 65520 2>/dev/null || true
+            export RUST_MIN_STACK=33554432
+            "$ROOT/bin/initdb" -D "$SMOKE_DIR/data" --no-locale --encoding UTF8 -U postgres -A trust
+          )
+          "$ROOT/bin/pg_controldata" -D "$SMOKE_DIR/data" >"$SMOKE_DIR/pg_controldata.out" 2>"$SMOKE_DIR/pg_controldata.err"
+          grep -q '^pg_control version number: *1800$' "$SMOKE_DIR/pg_controldata.out"
+          if [ -s "$SMOKE_DIR/pg_controldata.err" ]; then
+            echo "pg_controldata reported warnings on fresh initdb cluster:" >&2
+            cat "$SMOKE_DIR/pg_controldata.err" >&2
+            exit 1
+          fi
+          "$ROOT/bin/pg_checksums" --check -D "$SMOKE_DIR/data" \
+            >"$SMOKE_DIR/pg_checksums.out" 2>"$SMOKE_DIR/pg_checksums.err"
+          grep -q '^Checksum operation completed$' "$SMOKE_DIR/pg_checksums.out"
+          grep -q '^Bad checksums: *0$' "$SMOKE_DIR/pg_checksums.out"
+          grep -q '^Data checksum version: *1$' "$SMOKE_DIR/pg_checksums.out"
+          if [ -s "$SMOKE_DIR/pg_checksums.err" ]; then
+            echo "pg_checksums reported warnings on fresh initdb cluster:" >&2
+            cat "$SMOKE_DIR/pg_checksums.err" >&2
+            exit 1
+          fi
+          PORT=5432
+          (
+            ulimit -s 65520 2>/dev/null || true
+            export RUST_MIN_STACK=33554432
+            exec "$ROOT/bin/postgres" -D "$SMOKE_DIR/data" -k "$SMOKE_DIR/socket" -p "$PORT" \
+              -c listen_addresses= -c io_method=sync -c max_stack_depth=60000 -c shared_buffers=16MB
+          ) >"$SMOKE_DIR/server.log" 2>&1 &
+          SERVER_PID=$!
+          run_psql() {
+            "$ROOT/bin/psql" -h "$SMOKE_DIR/socket" -p "$PORT" -U postgres -d postgres \
+              -X -v ON_ERROR_STOP=1 -At "$@"
+          }
+          ready=0
+          for _ in $(seq 1 120); do
+            if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+              break
+            fi
+            if run_psql -c "SELECT 1" >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "server failed to become ready" >&2
+            cat "$SMOKE_DIR/server.log" >&2 || true
+            exit 1
+          fi
+          version="$(run_psql -c 'SELECT version()')"
+          echo "server version: $version"
+          case "$version" in
+            *"PostgreSQL 18.6 (pgrust ${VERSION}"*) ;;
+            *)
+              echo "unexpected server version: $version" >&2
+              exit 1
+              ;;
+          esac
+          if [ -n "$PGRUST_BUILD_ID" ]; then
+            case "$version" in
+              *"build ${PGRUST_BUILD_ID}"*) ;;
+              *)
+                echo "server version lacks build id ${PGRUST_BUILD_ID}: $version" >&2
+                exit 1
+                ;;
+            esac
+          fi
+          cat > "$SMOKE_DIR/smoke.sql" <<'SQL'
+          CREATE TABLE smoke_rel (id integer PRIMARY KEY, note text, amount numeric(10,2));
+          INSERT INTO smoke_rel VALUES (1, 'alpha', 10.5), (2, 'beta', NULL);
+          SELECT count(*) = 2 AND min(note) = 'alpha' AND max(amount) = 10.50 FROM smoke_rel;
+          CREATE ACCESS METHOD pgrcolumnar TYPE TABLE HANDLER heap_tableam_handler;
+          CREATE TABLE smoke_col (id bigint, kind text, val double precision) USING pgrcolumnar;
+          INSERT INTO smoke_col VALUES (1, 'alpha', 1.5), (2, 'beta', 2.5);
+          UPDATE smoke_col SET val = val + 10 WHERE id = 2;
+          DELETE FROM smoke_col WHERE id = 1;
+          SELECT count(*) = 1 AND min(val) = 12.5 FROM smoke_col;
+          SQL
+          sql_out="$(run_psql -f "$SMOKE_DIR/smoke.sql")"
+          printf '%s\n' "$sql_out"
+          if [ "$(printf '%s\n' "$sql_out" | grep -c '^t$')" -lt 2 ]; then
+            echo "SQL/columnar smoke assertions failed" >&2
+            exit 1
+          fi
+          kill -INT "$SERVER_PID"
+          wait_rc=0
+          wait "$SERVER_PID" || wait_rc=$?
+          SERVER_PID=""
+          if [ "$wait_rc" -ne 0 ]; then
+            echo "server exited non-zero after SIGINT: $wait_rc" >&2
+            exit 1
+          fi
+          WAL_SEG="$(ls "$SMOKE_DIR/data/pg_wal" | grep -E '^[0-9A-F]{24}$' | LC_ALL=C sort | head -n 1 || true)"
+          test -n "$WAL_SEG"
+          # Bounded reads: current pgrust WAL ends in zero space, so a
+          # to-end read reports an invalid record length at the zero tail.
+          "$ROOT/bin/pg_waldump" -p "$SMOKE_DIR/data/pg_wal" "$WAL_SEG" --limit 1 \
+            >"$SMOKE_DIR/pg_waldump_first.out" 2>"$SMOKE_DIR/pg_waldump_first.err"
+          grep -q 'rmgr: ' "$SMOKE_DIR/pg_waldump_first.out"
+          "$ROOT/bin/pg_waldump" -p "$SMOKE_DIR/data/pg_wal" "$WAL_SEG" --stats --limit 25 \
+            >"$SMOKE_DIR/pg_waldump_stats.out" 2>"$SMOKE_DIR/pg_waldump_stats.err"
+          grep -q '^WAL statistics between ' "$SMOKE_DIR/pg_waldump_stats.out"
+          grep -q '^Total ' "$SMOKE_DIR/pg_waldump_stats.out"
+          if [ -s "$SMOKE_DIR/pg_waldump_first.err" ] || [ -s "$SMOKE_DIR/pg_waldump_stats.err" ]; then
+            echo "pg_waldump reported warnings on fresh initdb cluster:" >&2
+            cat "$SMOKE_DIR/pg_waldump_first.err" "$SMOKE_DIR/pg_waldump_stats.err" >&2
+            exit 1
+          fi
+          echo "SMOKE_OK"
+          SMOKE_SCRIPT_EOF
+          chmod 0755 "$SMOKE_SCRIPT"
+          if [ "$(id -u)" = "0" ] && command -v runuser >/dev/null 2>&1; then
+            # pgrust refuses to run as root (GitHub container jobs default to
+            # root), so run the live smoke as a dedicated unprivileged user.
+            id -u pgrust >/dev/null 2>&1 || useradd --create-home --shell /bin/bash pgrust
+            chmod -R a+rX "$(dirname "$TARBALL")" 2>/dev/null || true
+            runuser -u pgrust -- env \
+              TARBALL="$TARBALL" \
+              VERSION="$VERSION" \
+              PLATFORM="$PLATFORM" \
+              PGRUST_BUILD_ID="${PGRUST_BUILD_ID:-}" \
+              TMPDIR=/tmp \
+              bash "$SMOKE_SCRIPT"
+          else
+            env \
+              TARBALL="$TARBALL" \
+              VERSION="$VERSION" \
+              PLATFORM="$PLATFORM" \
+              PGRUST_BUILD_ID="${PGRUST_BUILD_ID:-}" \
+              bash "$SMOKE_SCRIPT"
+          fi
+          echo "::notice title=Tarball smoke::$(basename "$TARBALL") passed layout, operator payload/preflight, checksum, pg_controldata/pg_checksums/pg_waldump, and live SQL/columnar smoke."
+      - name: Upload platform release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: |
+            target/release-artifacts/pgrust-${{ needs.preflight.outputs.version }}-${{ matrix.platform }}.tar.gz
+            target/release-artifacts/pgrust-${{ needs.preflight.outputs.version }}-${{ matrix.platform }}.tar.gz.sha256
+            target/release-artifacts/pgrust-${{ needs.preflight.outputs.version }}-${{ matrix.platform }}.BUILD_INFO.json
+          if-no-files-found: error
+          retention-days: 14
+
+  build-macos:
+    name: build + package (macOS ${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 360
+    needs: preflight
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-arm64
+            os: macos-15
+            target: aarch64-apple-darwin
+    env:
+      TARGET: ${{ matrix.target }}
+      PLATFORM: ${{ matrix.platform }}
+      VERSION: ${{ needs.preflight.outputs.version }}
+      COMMIT: ${{ needs.preflight.outputs.commit }}
+      SOURCE_DATE_EPOCH: ${{ needs.preflight.outputs.source_date_epoch }}
+      PGRUST_BUILD_ID: ${{ needs.preflight.outputs.short_commit }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: Install Rust 1.96.0 (pinned)
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: release-${{ matrix.platform }}
+      - name: Install system dependencies (macOS)
+        run: |
+          brew install re2 pkg-config
+      - name: Build release binaries (dist profile, main_main/full)
+        run: |
+          # Heavy fat-LTO build (~943 workspace members). psql is the Rust
+          # client in crates/bin/psql, pg_controldata is the read-only
+          # control-file/CRC CLI in crates/bin/pg_controldata, pg_checksums is
+          # the offline page checksum CLI in crates/bin/pg_checksums, and
+          # pg_waldump is the offline read-only WAL decode/statistics CLI in
+          # crates/bin/pg_waldump; the tarball contract is
+          # bin/{postgres,initdb,psql,pg_controldata,pg_checksums,pg_waldump}
+          # + bin/share/.
+          CARGO_INCREMENTAL=0 TZ=UTC LC_ALL=C cargo build \
+            --profile dist \
+            --locked \
+            --target "$TARGET" \
+            -p main_main -p initdb -p psql -p pg_controldata_cli \
+            -p pg_checksums_cli -p pg_waldump_cli \
+            --features main_main/full
+      - name: Verify built binaries and staged share tree
+        run: |
+          set -euo pipefail
+          BIN_DIR="target/$TARGET/dist"
+          test -x "$BIN_DIR/postgres"
+          test -x "$BIN_DIR/initdb"
+          test -x "$BIN_DIR/psql"
+          test -x "$BIN_DIR/pg_controldata"
+          test -x "$BIN_DIR/pg_checksums"
+          test -x "$BIN_DIR/pg_waldump"
+          test -f "$BIN_DIR/share/postgres.bki"
+          test -d "$BIN_DIR/share/timezone"
+          test -d "$BIN_DIR/share/extension"
+          "$BIN_DIR/postgres" --version
+          "$BIN_DIR/initdb" --version
+          "$BIN_DIR/psql" --version
+          "$BIN_DIR/pg_controldata" --version
+          "$BIN_DIR/pg_controldata" --help >/dev/null
+          "$BIN_DIR/pg_checksums" --version
+          "$BIN_DIR/pg_checksums" --help >/dev/null
+          "$BIN_DIR/pg_waldump" --version
+          "$BIN_DIR/pg_waldump" --help >/dev/null
+      - name: Sign macOS binaries with Developer ID (gated on Apple secrets)
+        env:
+          MACOS_SIGN_CERT_P12_BASE64: ${{ secrets.MACOS_SIGN_CERT_P12_BASE64 }}
+          MACOS_SIGN_CERT_PASSWORD: ${{ secrets.MACOS_SIGN_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          APPLE_NOTARY_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
+          PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          # BLOCKING for non-prerelease macOS artifacts. Sign each Mach-O
+          # binary with Developer ID + hardened runtime + trusted timestamp
+          # BEFORE packaging/checksums so the tarball hashes cover signed
+          # binaries. Cert/key material is imported into a temporary keychain
+          # that sign_macos.sh deletes on exit, and secrets are never printed.
+          HAVE_SIGN=1
+          if [ -z "${MACOS_SIGN_CERT_P12_BASE64:-}" ] || [ -z "${MACOS_SIGN_CERT_PASSWORD:-}" ] || [ -z "${MACOS_SIGN_IDENTITY:-}" ]; then
+            HAVE_SIGN=0
+          fi
+          HAVE_NOTARY=1
+          if [ -z "${APPLE_NOTARY_KEY_ID:-}" ] || [ -z "${APPLE_NOTARY_ISSUER_ID:-}" ] || [ -z "${APPLE_NOTARY_KEY_P8_BASE64:-}" ]; then
+            HAVE_NOTARY=0
+          fi
+          if [ "$HAVE_SIGN" -eq 0 ] && [ "$HAVE_NOTARY" -eq 0 ]; then
+            if [ "${PRERELEASE:-}" = "true" ]; then
+              echo "::warning title=macOS artifacts are ad-hoc signed only::No Apple Developer ID/notarization secrets configured; prerelease artifacts remain ad-hoc signed and are NOT notarized (README Gatekeeper note). GA requires signing/notarization."
+              exit 0
+            fi
+            echo "::error title=macOS signing/notarization required::Non-prerelease releases require MACOS_SIGN_CERT_P12_BASE64, MACOS_SIGN_CERT_PASSWORD, MACOS_SIGN_IDENTITY, APPLE_NOTARY_KEY_ID, APPLE_NOTARY_ISSUER_ID, and APPLE_NOTARY_KEY_P8_BASE64." >&2
+            exit 1
+          fi
+          if [ "$HAVE_SIGN" -ne 1 ] || [ "$HAVE_NOTARY" -ne 1 ]; then
+            echo "::error title=Incomplete macOS signing/notarization secrets::Configure all of MACOS_SIGN_CERT_P12_BASE64, MACOS_SIGN_CERT_PASSWORD, MACOS_SIGN_IDENTITY, APPLE_NOTARY_KEY_ID, APPLE_NOTARY_ISSUER_ID, and APPLE_NOTARY_KEY_P8_BASE64 (or none for a prerelease ad-hoc waiver)." >&2
+            exit 1
+          fi
+          scripts/release/sign_macos.sh \
+            --bin-dir "target/$TARGET/dist" \
+            --mode developer-id \
+            --identity "$MACOS_SIGN_IDENTITY" \
+            --import-cert \
+            --options runtime \
+            --timestamp default \
+            --report target/macos-signing-report.json
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f target/macos-signing-report.json ]; then
+            {
+              echo "### macOS Developer ID signing"
+              echo '```json'
+              cat target/macos-signing-report.json
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Package release tarball, checksums, and build metadata
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          RUSTC_VERSION="$(rustc --version)"
+          CARGO_VERSION="$(cargo --version)"
+          scripts/release/build_release.sh \
+            --version "$VERSION" \
+            --commit "$COMMIT" \
+            --target "$TARGET" \
+            --platform "$PLATFORM" \
+            --bin-dir "target/$TARGET/dist" \
+            --share-dir "target/$TARGET/dist/share" \
+            --out-dir "$RELEASE_OUT_DIR" \
+            --profile dist \
+            --features main_main/full \
+            --source-date-epoch "$SOURCE_DATE_EPOCH" \
+            --rustc "$RUSTC_VERSION" \
+            --cargo "$CARGO_VERSION"
+      - name: Smoke-test packaged tarball (layout + checksums + live SQL/columnar)
+        shell: bash
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          TARBALL="$PWD/$RELEASE_OUT_DIR/pgrust-${VERSION}-${PLATFORM}.tar.gz"
+          test -f "$TARBALL"
+          SMOKE_SCRIPT="$(mktemp "${TMPDIR:-/tmp}/pgrust-smoke-script.XXXXXX")"
+          trap 'rm -f "$SMOKE_SCRIPT"' EXIT
+          cat > "$SMOKE_SCRIPT" <<'SMOKE_SCRIPT_EOF'
+          set -euo pipefail
+          TARBALL="${TARBALL:?TARBALL is required}"
+          VERSION="${VERSION:?VERSION is required}"
+          PLATFORM="${PLATFORM:?PLATFORM is required}"
+          PGRUST_BUILD_ID="${PGRUST_BUILD_ID:-}"
+          SHAFILE="${TARBALL}.sha256"
+          test -f "$TARBALL"
+          test -f "$SHAFILE"
+          (
+            cd "$(dirname "$TARBALL")"
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum -c "$(basename "$SHAFILE")"
+            else
+              shasum -a 256 -c "$(basename "$SHAFILE")"
+            fi
+          )
+          SMOKE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pgrust-smoke.XXXXXX")"
+          SERVER_PID=""
+          cleanup() {
+            if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
+              kill -INT "$SERVER_PID" 2>/dev/null || true
+              for _ in $(seq 1 60); do
+                kill -0 "$SERVER_PID" 2>/dev/null || break
+                sleep 0.5
+              done
+              if kill -0 "$SERVER_PID" 2>/dev/null; then
+                kill -TERM "$SERVER_PID" 2>/dev/null || true
+              fi
+              wait "$SERVER_PID" 2>/dev/null || true
+            fi
+            rm -rf "$SMOKE_DIR"
+          }
+          trap cleanup EXIT
+          tar -xzf "$TARBALL" -C "$SMOKE_DIR"
+          ROOT="$(cd "$SMOKE_DIR/pgrust-${VERSION}-${PLATFORM}" && pwd -P)"
+          test -f "$ROOT/README.md"
+          test -f "$ROOT/LICENSE"
+          test -f "$ROOT/NOTICE"
+          test -f "$ROOT/BUILD_INFO.json"
+          test -f "$ROOT/SHA256SUMS"
+          test -f "$ROOT/bin/share/postgres.bki"
+          test -d "$ROOT/bin/share/timezone"
+          grep -Fq '"binaries": ["postgres", "initdb", "psql", "pg_controldata", "pg_checksums", "pg_waldump"]' "$ROOT/BUILD_INFO.json"
+          grep -Fq '"payload_dirs": ["deploy", "docs/runbooks", "scripts/ops"]' "$ROOT/BUILD_INFO.json"
+          grep -Fq '"layout": "bin/{postgres,initdb,psql,pg_controldata,pg_checksums,pg_waldump,share/}, deploy/, docs/runbooks/, scripts/ops/"' "$ROOT/BUILD_INFO.json"
+          test -d "$ROOT/scripts/ops"
+          test -x "$ROOT/scripts/ops/single_node_preflight.sh"
+          test -x "$ROOT/scripts/ops/test_single_node_preflight.sh"
+          test -f "$ROOT/deploy/systemd/pgrust.service"
+          test -f "$ROOT/deploy/systemd/pgrust.env.example"
+          test -f "$ROOT/deploy/backup/pgrust-backup.service"
+          test -f "$ROOT/deploy/backup/pgrust-backup.timer"
+          test -f "$ROOT/deploy/backup/pgrust-backup.env.example"
+          test -f "$ROOT/docs/runbooks/operations.md"
+          test -f "$ROOT/docs/runbooks/backup-restore-pitr.md"
+          test ! -e "$ROOT/bin/pg_dump"
+          test ! -e "$ROOT/bin/pg_dumpall"
+          test ! -e "$ROOT/bin/pg_restore"
+          test ! -e "$ROOT/bin/pg_basebackup"
+          test ! -e "$ROOT/bin/pg_verifybackup"
+          (
+            cd "$ROOT"
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum -c SHA256SUMS
+            else
+              shasum -a 256 -c SHA256SUMS
+            fi
+          )
+          grep -q '  scripts/ops/single_node_preflight.sh$' "$ROOT/SHA256SUMS"
+          grep -q '  scripts/ops/test_single_node_preflight.sh$' "$ROOT/SHA256SUMS"
+          grep -q '  deploy/systemd/pgrust.service$' "$ROOT/SHA256SUMS"
+          grep -q '  deploy/backup/pgrust-backup.service$' "$ROOT/SHA256SUMS"
+          grep -q '  docs/runbooks/operations.md$' "$ROOT/SHA256SUMS"
+          grep -q '  docs/runbooks/backup-restore-pitr.md$' "$ROOT/SHA256SUMS"
+          "$ROOT/scripts/ops/single_node_preflight.sh" --help >/dev/null
+          PREFLIGHT_JSON="$SMOKE_DIR/preflight.json"
+          preflight_rc=0
+          "$ROOT/scripts/ops/single_node_preflight.sh" --json \
+            --pgrust-dir "$SMOKE_DIR/missing-pgrust-tree" \
+            >"$PREFLIGHT_JSON" 2>"$SMOKE_DIR/preflight.err" || preflight_rc=$?
+          if [ "$preflight_rc" -ne 1 ]; then
+            cat "$SMOKE_DIR/preflight.err" >&2
+            echo "single_node_preflight.sh --json expected exit 1 for missing pgrust tree, got $preflight_rc" >&2
+            exit 1
+          fi
+          grep -Fq '"tool": "single_node_preflight.sh"' "$PREFLIGHT_JSON"
+          grep -Fq "\"deploy_dir\": \"$ROOT/deploy\"" "$PREFLIGHT_JSON"
+          unset PGRUST_PGSHAREDIR PGRUST_TZDIR
+          "$ROOT/bin/postgres" --version
+          "$ROOT/bin/initdb" --version
+          "$ROOT/bin/psql" --version
+          "$ROOT/bin/pg_controldata" --version
+          "$ROOT/bin/pg_controldata" --help >/dev/null
+          "$ROOT/bin/pg_checksums" --version
+          "$ROOT/bin/pg_checksums" --help >/dev/null
+          "$ROOT/bin/pg_waldump" --version
+          "$ROOT/bin/pg_waldump" --help >/dev/null
+          mkdir -p "$SMOKE_DIR/data" "$SMOKE_DIR/socket"
+          (
+            ulimit -s 65520 2>/dev/null || true
+            export RUST_MIN_STACK=33554432
+            "$ROOT/bin/initdb" -D "$SMOKE_DIR/data" --no-locale --encoding UTF8 -U postgres -A trust
+          )
+          "$ROOT/bin/pg_controldata" -D "$SMOKE_DIR/data" >"$SMOKE_DIR/pg_controldata.out" 2>"$SMOKE_DIR/pg_controldata.err"
+          grep -q '^pg_control version number: *1800$' "$SMOKE_DIR/pg_controldata.out"
+          if [ -s "$SMOKE_DIR/pg_controldata.err" ]; then
+            echo "pg_controldata reported warnings on fresh initdb cluster:" >&2
+            cat "$SMOKE_DIR/pg_controldata.err" >&2
+            exit 1
+          fi
+          "$ROOT/bin/pg_checksums" --check -D "$SMOKE_DIR/data" \
+            >"$SMOKE_DIR/pg_checksums.out" 2>"$SMOKE_DIR/pg_checksums.err"
+          grep -q '^Checksum operation completed$' "$SMOKE_DIR/pg_checksums.out"
+          grep -q '^Bad checksums: *0$' "$SMOKE_DIR/pg_checksums.out"
+          grep -q '^Data checksum version: *1$' "$SMOKE_DIR/pg_checksums.out"
+          if [ -s "$SMOKE_DIR/pg_checksums.err" ]; then
+            echo "pg_checksums reported warnings on fresh initdb cluster:" >&2
+            cat "$SMOKE_DIR/pg_checksums.err" >&2
+            exit 1
+          fi
+          PORT=5432
+          (
+            ulimit -s 65520 2>/dev/null || true
+            export RUST_MIN_STACK=33554432
+            exec "$ROOT/bin/postgres" -D "$SMOKE_DIR/data" -k "$SMOKE_DIR/socket" -p "$PORT" \
+              -c listen_addresses= -c io_method=sync -c max_stack_depth=60000 -c shared_buffers=16MB
+          ) >"$SMOKE_DIR/server.log" 2>&1 &
+          SERVER_PID=$!
+          run_psql() {
+            "$ROOT/bin/psql" -h "$SMOKE_DIR/socket" -p "$PORT" -U postgres -d postgres \
+              -X -v ON_ERROR_STOP=1 -At "$@"
+          }
+          ready=0
+          for _ in $(seq 1 120); do
+            if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+              break
+            fi
+            if run_psql -c "SELECT 1" >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "server failed to become ready" >&2
+            cat "$SMOKE_DIR/server.log" >&2 || true
+            exit 1
+          fi
+          version="$(run_psql -c 'SELECT version()')"
+          echo "server version: $version"
+          case "$version" in
+            *"PostgreSQL 18.6 (pgrust ${VERSION}"*) ;;
+            *)
+              echo "unexpected server version: $version" >&2
+              exit 1
+              ;;
+          esac
+          if [ -n "$PGRUST_BUILD_ID" ]; then
+            case "$version" in
+              *"build ${PGRUST_BUILD_ID}"*) ;;
+              *)
+                echo "server version lacks build id ${PGRUST_BUILD_ID}: $version" >&2
+                exit 1
+                ;;
+            esac
+          fi
+          cat > "$SMOKE_DIR/smoke.sql" <<'SQL'
+          CREATE TABLE smoke_rel (id integer PRIMARY KEY, note text, amount numeric(10,2));
+          INSERT INTO smoke_rel VALUES (1, 'alpha', 10.5), (2, 'beta', NULL);
+          SELECT count(*) = 2 AND min(note) = 'alpha' AND max(amount) = 10.50 FROM smoke_rel;
+          CREATE ACCESS METHOD pgrcolumnar TYPE TABLE HANDLER heap_tableam_handler;
+          CREATE TABLE smoke_col (id bigint, kind text, val double precision) USING pgrcolumnar;
+          INSERT INTO smoke_col VALUES (1, 'alpha', 1.5), (2, 'beta', 2.5);
+          UPDATE smoke_col SET val = val + 10 WHERE id = 2;
+          DELETE FROM smoke_col WHERE id = 1;
+          SELECT count(*) = 1 AND min(val) = 12.5 FROM smoke_col;
+          SQL
+          sql_out="$(run_psql -f "$SMOKE_DIR/smoke.sql")"
+          printf '%s\n' "$sql_out"
+          if [ "$(printf '%s\n' "$sql_out" | grep -c '^t$')" -lt 2 ]; then
+            echo "SQL/columnar smoke assertions failed" >&2
+            exit 1
+          fi
+          kill -INT "$SERVER_PID"
+          wait_rc=0
+          wait "$SERVER_PID" || wait_rc=$?
+          SERVER_PID=""
+          if [ "$wait_rc" -ne 0 ]; then
+            echo "server exited non-zero after SIGINT: $wait_rc" >&2
+            exit 1
+          fi
+          WAL_SEG="$(ls "$SMOKE_DIR/data/pg_wal" | grep -E '^[0-9A-F]{24}$' | LC_ALL=C sort | head -n 1 || true)"
+          test -n "$WAL_SEG"
+          # Bounded reads: current pgrust WAL ends in zero space, so a
+          # to-end read reports an invalid record length at the zero tail.
+          "$ROOT/bin/pg_waldump" -p "$SMOKE_DIR/data/pg_wal" "$WAL_SEG" --limit 1 \
+            >"$SMOKE_DIR/pg_waldump_first.out" 2>"$SMOKE_DIR/pg_waldump_first.err"
+          grep -q 'rmgr: ' "$SMOKE_DIR/pg_waldump_first.out"
+          "$ROOT/bin/pg_waldump" -p "$SMOKE_DIR/data/pg_wal" "$WAL_SEG" --stats --limit 25 \
+            >"$SMOKE_DIR/pg_waldump_stats.out" 2>"$SMOKE_DIR/pg_waldump_stats.err"
+          grep -q '^WAL statistics between ' "$SMOKE_DIR/pg_waldump_stats.out"
+          grep -q '^Total ' "$SMOKE_DIR/pg_waldump_stats.out"
+          if [ -s "$SMOKE_DIR/pg_waldump_first.err" ] || [ -s "$SMOKE_DIR/pg_waldump_stats.err" ]; then
+            echo "pg_waldump reported warnings on fresh initdb cluster:" >&2
+            cat "$SMOKE_DIR/pg_waldump_first.err" "$SMOKE_DIR/pg_waldump_stats.err" >&2
+            exit 1
+          fi
+          echo "SMOKE_OK"
+          SMOKE_SCRIPT_EOF
+          chmod 0755 "$SMOKE_SCRIPT"
+          env \
+            TARBALL="$TARBALL" \
+            VERSION="$VERSION" \
+            PLATFORM="$PLATFORM" \
+            PGRUST_BUILD_ID="${PGRUST_BUILD_ID:-}" \
+            bash "$SMOKE_SCRIPT"
+          echo "::notice title=Tarball smoke::$(basename "$TARBALL") passed layout, operator payload/preflight, checksum, pg_controldata/pg_checksums/pg_waldump, and live SQL/columnar smoke."
+      - name: Notarize signed macOS binaries (gated on Apple secrets)
+        env:
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          APPLE_NOTARY_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
+          PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          HAVE_NOTARY=1
+          if [ -z "${APPLE_NOTARY_KEY_ID:-}" ] || [ -z "${APPLE_NOTARY_ISSUER_ID:-}" ] || [ -z "${APPLE_NOTARY_KEY_P8_BASE64:-}" ]; then
+            HAVE_NOTARY=0
+          fi
+          if [ "$HAVE_NOTARY" -eq 0 ]; then
+            if [ "${PRERELEASE:-}" = "true" ]; then
+              echo "::warning title=macOS notarization skipped::No APPLE_NOTARY_* secrets configured; prerelease artifact is not notarized (ad-hoc signed only)."
+              exit 0
+            fi
+            echo "::error title=macOS notarization required::Non-prerelease releases require APPLE_NOTARY_KEY_ID, APPLE_NOTARY_ISSUER_ID, and APPLE_NOTARY_KEY_P8_BASE64." >&2
+            exit 1
+          fi
+          # Notarize a zip of ONLY the Developer ID-signed binaries/share tree
+          # (not build cache/deps). The .tar.gz release artifact itself cannot
+          # be stapled; this submission records Apple's notarization verdict
+          # for the exact signed binaries packaged into the tarball.
+          # Credentials stay in env; the API key is written to a 0600 temp file
+          # by notarize_macos.sh and deleted on exit.
+          rm -rf target/notarization
+          stage="target/notarization/pgrust-${VERSION}-${PLATFORM}"
+          archive="target/notarization/pgrust-${VERSION}-${PLATFORM}-notarization.zip"
+          mkdir -p "$stage"
+          for bin in postgres initdb psql pg_controldata pg_checksums pg_waldump; do
+            cp "target/$TARGET/dist/$bin" "$stage/$bin"
+          done
+          cp -R "target/$TARGET/dist/share" "$stage/share"
+          ditto -c -k --keepParent "$stage" "$archive"
+          scripts/release/notarize_macos.sh \
+            --artifact "$archive" \
+            --submit \
+            --report target/macos-notarization-report.json
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f target/macos-notarization-report.json ]; then
+            {
+              echo "### macOS notarization"
+              echo '```json'
+              cat target/macos-notarization-report.json
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload platform release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: |
+            target/release-artifacts/pgrust-${{ needs.preflight.outputs.version }}-${{ matrix.platform }}.tar.gz
+            target/release-artifacts/pgrust-${{ needs.preflight.outputs.version }}-${{ matrix.platform }}.tar.gz.sha256
+            target/release-artifacts/pgrust-${{ needs.preflight.outputs.version }}-${{ matrix.platform }}.BUILD_INFO.json
+          if-no-files-found: error
+          retention-days: 14
+
+  container-release-plan:
+    name: container release gate (owner-gated, fail closed)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    needs: preflight
+    outputs:
+      enabled: ${{ steps.gate.outputs.enabled }}
+      registry: ${{ steps.gate.outputs.registry }}
+      repository: ${{ steps.gate.outputs.repository }}
+      sign_mode: ${{ steps.gate.outputs.sign_mode }}
+    steps:
+      - name: Evaluate container release switches, secrets, and tools
+        id: gate
+        env:
+          ENABLE_CONTAINER_RELEASE: ${{ vars.ENABLE_CONTAINER_RELEASE }}
+          CONTAINER_REGISTRY: ${{ vars.CONTAINER_REGISTRY }}
+          CONTAINER_REPOSITORY: ${{ vars.CONTAINER_REPOSITORY }}
+          CONTAINER_SIGN_MODE: ${{ vars.CONTAINER_SIGN_MODE }}
+          CONTAINER_REGISTRY_USERNAME: ${{ secrets.CONTAINER_REGISTRY_USERNAME }}
+          CONTAINER_REGISTRY_TOKEN: ${{ secrets.CONTAINER_REGISTRY_TOKEN }}
+          CONTAINER_COSIGN_PRIVATE_KEY_BASE64: ${{ secrets.CONTAINER_COSIGN_PRIVATE_KEY_BASE64 }}
+          CONTAINER_COSIGN_PUBLIC_KEY_BASE64: ${{ secrets.CONTAINER_COSIGN_PUBLIC_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+          enabled="${ENABLE_CONTAINER_RELEASE:-}"
+          case "$enabled" in
+            true|false) ;;
+            '')
+              enabled=false
+              ;;
+            *)
+              echo "::error title=Invalid container release switch::vars.ENABLE_CONTAINER_RELEASE must be 'true' or 'false' (or unset for disabled), got '$enabled'." >&2
+              exit 1
+              ;;
+          esac
+          if [ "$enabled" != "true" ]; then
+            {
+              echo "enabled=false"
+              echo "registry="
+              echo "repository="
+              echo "sign_mode="
+            } >> "$GITHUB_OUTPUT"
+            echo "::notice title=Container release skipped::vars.ENABLE_CONTAINER_RELEASE is not 'true'; no container image was built, pushed, signed, or verified. Set vars.ENABLE_CONTAINER_RELEASE=true, vars.CONTAINER_REGISTRY, vars.CONTAINER_REPOSITORY, vars.CONTAINER_SIGN_MODE, and the registry/cosign secrets to enable."
+            {
+              echo "### Container release: skipped (owner gate)"
+              echo ""
+              echo "- \`vars.ENABLE_CONTAINER_RELEASE\` is \`${enabled}\` (must be \`true\`); no container jobs ran."
+              echo "- No container image build, registry push, SBOM attestation, or cosign signing/verification was performed."
+              echo "- Required when enabling: \`vars.CONTAINER_REGISTRY\`, \`vars.CONTAINER_REPOSITORY\`, \`vars.CONTAINER_SIGN_MODE\` (\`keyless\` or \`key\`), \`secrets.CONTAINER_REGISTRY_USERNAME\`, \`secrets.CONTAINER_REGISTRY_TOKEN\`, and for key mode \`secrets.CONTAINER_COSIGN_PRIVATE_KEY_BASE64\` + \`secrets.CONTAINER_COSIGN_PUBLIC_KEY_BASE64\`."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          fail() {
+            echo "::error title=Container release misconfigured::$*" >&2
+            exit 1
+          }
+          [ -n "${CONTAINER_REGISTRY:-}" ] || fail "vars.CONTAINER_REGISTRY is required when vars.ENABLE_CONTAINER_RELEASE=true (owner-approved registry host, e.g. ghcr.io)."
+          case "${CONTAINER_REGISTRY}" in
+            ''|*[!A-Za-z0-9.:-]*)
+              fail "vars.CONTAINER_REGISTRY must be a registry host[:port] with no scheme or path."
+              ;;
+          esac
+          [ -n "${CONTAINER_REPOSITORY:-}" ] || fail "vars.CONTAINER_REPOSITORY is required when vars.ENABLE_CONTAINER_RELEASE=true (e.g. owner/pgrust)."
+          if ! grep -Eq '^[a-z0-9][a-z0-9._/-]{0,127}$' <<< "${CONTAINER_REPOSITORY}"; then
+            fail "vars.CONTAINER_REPOSITORY must be a lowercase repository path without tags/digests (e.g. owner/pgrust)."
+          fi
+          case "${CONTAINER_SIGN_MODE:-}" in
+            keyless|key) ;;
+            *)
+              fail "vars.CONTAINER_SIGN_MODE must be 'keyless' or 'key' when vars.ENABLE_CONTAINER_RELEASE=true."
+              ;;
+          esac
+          [ -n "${CONTAINER_REGISTRY_USERNAME:-}" ] || fail "secrets.CONTAINER_REGISTRY_USERNAME is required when vars.ENABLE_CONTAINER_RELEASE=true."
+          [ -n "${CONTAINER_REGISTRY_TOKEN:-}" ] || fail "secrets.CONTAINER_REGISTRY_TOKEN is required when vars.ENABLE_CONTAINER_RELEASE=true."
+          if [ "${CONTAINER_SIGN_MODE}" = "key" ]; then
+            [ -n "${CONTAINER_COSIGN_PRIVATE_KEY_BASE64:-}" ] || fail "secrets.CONTAINER_COSIGN_PRIVATE_KEY_BASE64 is required for vars.CONTAINER_SIGN_MODE=key."
+            [ -n "${CONTAINER_COSIGN_PUBLIC_KEY_BASE64:-}" ] || fail "secrets.CONTAINER_COSIGN_PUBLIC_KEY_BASE64 is required for vars.CONTAINER_SIGN_MODE=key."
+            for secret_name in CONTAINER_COSIGN_PRIVATE_KEY_BASE64 CONTAINER_COSIGN_PUBLIC_KEY_BASE64; do
+              if ! printf '%s' "${!secret_name}" | base64 --decode >/dev/null 2>&1; then
+                fail "secrets.${secret_name} is not valid base64 (value not shown)."
+              fi
+            done
+          fi
+          for tool in docker python3 base64 curl sha256sum; do
+            command -v "$tool" >/dev/null 2>&1 || fail "required tool '$tool' not found on runner."
+          done
+          docker buildx version >/dev/null 2>&1 || fail "docker buildx is required on the runner."
+          docker info >/dev/null 2>&1 || fail "Docker daemon is not reachable on the runner."
+          {
+            echo "enabled=true"
+            echo "registry=${CONTAINER_REGISTRY}"
+            echo "repository=${CONTAINER_REPOSITORY}"
+            echo "sign_mode=${CONTAINER_SIGN_MODE}"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Container release: enabled (owner-gated)"
+            echo ""
+            echo "- registry: \`${CONTAINER_REGISTRY}\`"
+            echo "- repository: \`${CONTAINER_REPOSITORY}\`"
+            echo "- cosign mode: \`${CONTAINER_SIGN_MODE}\`"
+            echo "- required variables/secrets present (values are never printed)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  container-build:
+    name: container image + SBOM (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    needs: [preflight, supply-chain, build-linux, container-release-plan]
+    if: >-
+      vars.ENABLE_CONTAINER_RELEASE == 'true' &&
+      needs.container-release-plan.outputs.enabled == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: ubuntu-24.04
+            arch: amd64
+            build_arch: x86_64
+          - platform: linux-aarch64
+            os: ubuntu-24.04-arm
+            arch: arm64
+            build_arch: arm64
+    env:
+      VERSION: ${{ needs.preflight.outputs.version }}
+      TAG: ${{ needs.preflight.outputs.tag }}
+      COMMIT: ${{ needs.preflight.outputs.commit }}
+      SOURCE_DATE_EPOCH: ${{ needs.preflight.outputs.source_date_epoch }}
+      PLATFORM: ${{ matrix.platform }}
+      CONTAINER_ARCH: ${{ matrix.arch }}
+      CONTAINER_BUILD_ARCH: ${{ matrix.build_arch }}
+      # Digest-pinned runtime base (PostgreSQL 18.7 / Debian 13.8, W168) and
+      # digest-pinned syft 1.58.0 image; never replace with mutable tags.
+      CONTAINER_BASE_IMAGE: postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
+      CONTAINER_SYFT_IMAGE: anchore/syft@sha256:1be4f32a53fdf0e20751603b88a26853044648089a017cc5cad7f5778a9fda03
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Download validated Linux release tarball (${{ matrix.platform }})
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: dist/release
+      - name: Download validated source SBOM
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: source-sbom
+          path: dist/sbom
+      - name: Validate Linux release tarball inputs (fail closed)
+        run: |
+          set -euo pipefail
+          tarball="dist/release/pgrust-${VERSION}-${PLATFORM}.tar.gz"
+          sidecar="${tarball}.sha256"
+          build_info="dist/release/pgrust-${VERSION}-${PLATFORM}.BUILD_INFO.json"
+          source_sbom="dist/sbom/pgrust-${VERSION}-source.cdx.json"
+          test -f "$tarball"
+          test -f "$sidecar"
+          test -f "$build_info"
+          test -s "$source_sbom"
+          (cd dist/release && sha256sum -c "$(basename "$sidecar")")
+      - name: Build container image (digest-pinned base, reproducible OCI archive)
+        run: |
+          set -euo pipefail
+          mkdir -p dist/container
+          scripts/release/build_container_image.sh \
+            --tarball "dist/release/pgrust-${VERSION}-${PLATFORM}.tar.gz" \
+            --arch "$CONTAINER_BUILD_ARCH" \
+            --tag "pgrust-local:${VERSION}-${CONTAINER_ARCH}" \
+            --output-oci "dist/container/pgrust-${VERSION}-${PLATFORM}-image.oci.tar" \
+            --metadata-out "dist/container/pgrust-${VERSION}-${PLATFORM}-image-metadata.json" \
+            --source-date-epoch "$SOURCE_DATE_EPOCH" \
+            --base-image "$CONTAINER_BASE_IMAGE" \
+            --version "$VERSION" \
+            --commit "$COMMIT"
+      - name: Generate and validate container CycloneDX SBOM (pinned syft)
+        run: |
+          set -euo pipefail
+          scripts/release/generate_container_sbom.sh \
+            --archive "dist/container/pgrust-${VERSION}-${PLATFORM}-image.oci.tar" \
+            --archive-format oci \
+            --version "$VERSION" \
+            --output "dist/container/pgrust-${VERSION}-${PLATFORM}-container.cdx.json" \
+            --source-sbom "dist/sbom/pgrust-${VERSION}-source.cdx.json" \
+            --syft-image "$CONTAINER_SYFT_IMAGE"
+          oci="dist/container/pgrust-${VERSION}-${PLATFORM}-image.oci.tar"
+          sbom="dist/container/pgrust-${VERSION}-${PLATFORM}-container.cdx.json"
+          oci_sha="$(sha256sum "$oci" | awk '{print $1}')"
+          sbom_sha="$(sha256sum "$sbom" | awk '{print $1}')"
+          echo "container OCI sha256: $oci_sha"
+          echo "container SBOM sha256: $sbom_sha"
+          {
+            echo "### Container build: ${PLATFORM}"
+            echo ""
+            echo "- base image: \`postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579\`"
+            echo "- OCI archive sha256: \`${oci_sha}\`"
+            echo "- container SBOM sha256: \`${sbom_sha}\`"
+            echo "- local only: **not pushed, signed, or verified in this job**"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload container image archive, SBOM, and metadata artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: container-image-${{ matrix.platform }}
+          path: dist/container/*
+          if-no-files-found: error
+          retention-days: 14
+
+  container-release:
+    name: push + cosign sign/verify container images (owner-gated)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    needs: [preflight, container-release-plan, container-build]
+    if: >-
+      vars.ENABLE_CONTAINER_RELEASE == 'true' &&
+      needs.container-release-plan.outputs.enabled == 'true'
+    # id-token: write is required only for keyless cosign (Fulcio/Rekor);
+    # packages: write supports an owner-approved GHCR destination. No
+    # contents: write and no attestations: write.
+    permissions:
+      contents: read
+      id-token: write
+      packages: write
+    env:
+      VERSION: ${{ needs.preflight.outputs.version }}
+      TAG: ${{ needs.preflight.outputs.tag }}
+      COMMIT: ${{ needs.preflight.outputs.commit }}
+      CONTAINER_REGISTRY: ${{ needs.container-release-plan.outputs.registry }}
+      CONTAINER_REPOSITORY: ${{ needs.container-release-plan.outputs.repository }}
+      CONTAINER_SIGN_MODE: ${{ needs.container-release-plan.outputs.sign_mode }}
+      CONTAINER_BASE_IMAGE: postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
+      CONTAINER_COSIGN_VERSION: "2.4.1"
+      CONTAINER_COSIGN_LINUX_AMD64_SHA256: 8b24b946dd5809c6bd93de08033bcf6bc0ed7d336b7785787c080f574b89249b
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Download per-arch container image archives, SBOMs, and metadata
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: container-image-*
+          path: dist/container
+          merge-multiple: true
+      - name: Install pinned cosign v2.4.1 (checksum verified, fail closed)
+        run: |
+          set -euo pipefail
+          bin_dir="${RUNNER_TEMP}/cosign-bin"
+          mkdir -p "$bin_dir"
+          url="https://github.com/sigstore/cosign/releases/download/v${CONTAINER_COSIGN_VERSION}/cosign-linux-amd64"
+          curl -fsSL --retry 3 --proto '=https' -o "$bin_dir/cosign" "$url"
+          actual="$(sha256sum "$bin_dir/cosign" | awk '{print $1}')"
+          if [ "$actual" != "$CONTAINER_COSIGN_LINUX_AMD64_SHA256" ]; then
+            echo "::error title=cosign checksum mismatch::expected ${CONTAINER_COSIGN_LINUX_AMD64_SHA256}, got ${actual}" >&2
+            exit 1
+          fi
+          chmod 0755 "$bin_dir/cosign"
+          echo "$bin_dir" >> "$GITHUB_PATH"
+          version_out="$("$bin_dir/cosign" version 2>&1)"
+          printf '%s\n' "$version_out"
+          case "$version_out" in
+            *"v${CONTAINER_COSIGN_VERSION}"*) ;;
+            *)
+              echo "::error title=cosign version mismatch::expected v${CONTAINER_COSIGN_VERSION}" >&2
+              exit 1
+              ;;
+          esac
+      - name: Push per-arch images, sign + attest SBOM, verify, record digest/metadata
+        env:
+          ENABLE_CONTAINER_RELEASE: ${{ vars.ENABLE_CONTAINER_RELEASE }}
+          CONTAINER_REGISTRY_USERNAME: ${{ secrets.CONTAINER_REGISTRY_USERNAME }}
+          CONTAINER_REGISTRY_TOKEN: ${{ secrets.CONTAINER_REGISTRY_TOKEN }}
+          CONTAINER_COSIGN_PRIVATE_KEY_BASE64: ${{ secrets.CONTAINER_COSIGN_PRIVATE_KEY_BASE64 }}
+          CONTAINER_COSIGN_PUBLIC_KEY_BASE64: ${{ secrets.CONTAINER_COSIGN_PUBLIC_KEY_BASE64 }}
+          CONTAINER_COSIGN_PASSWORD: ${{ secrets.CONTAINER_COSIGN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          fail() {
+            echo "::error title=Container release failed::$*" >&2
+            exit 1
+          }
+          [ "${ENABLE_CONTAINER_RELEASE:-}" = "true" ] || fail "vars.ENABLE_CONTAINER_RELEASE is not true; refusing to push/sign."
+          [ -n "${CONTAINER_REGISTRY:-}" ] && [ -n "${CONTAINER_REPOSITORY:-}" ] || fail "registry variables are missing; refusing to push/sign."
+          [ -n "${CONTAINER_REGISTRY_USERNAME:-}" ] && [ -n "${CONTAINER_REGISTRY_TOKEN:-}" ] || fail "registry credentials are missing; refusing to push/sign."
+          case "${CONTAINER_SIGN_MODE:-}" in
+            keyless|key) ;;
+            *) fail "vars.CONTAINER_SIGN_MODE must be keyless or key." ;;
+          esac
+          cosign_bin="${RUNNER_TEMP}/cosign-bin/cosign"
+          test -x "$cosign_bin" || fail "pinned cosign binary not found at ${cosign_bin}."
+          cosign_version_out="$("$cosign_bin" version 2>&1 || true)"
+          case "$cosign_version_out" in
+            *"v${CONTAINER_COSIGN_VERSION}"*) ;;
+            *) fail "cosign version is not v${CONTAINER_COSIGN_VERSION}." ;;
+          esac
+          umask 077
+          work="$(mktemp -d "${RUNNER_TEMP:-/tmp}/pgrust-container-release.XXXXXX")"
+          logged_in=0
+          cleanup() {
+            if [ "$logged_in" = "1" ]; then
+              docker logout "${CONTAINER_REGISTRY}" >/dev/null 2>&1 || true
+            fi
+            rm -rf -- "$work"
+          }
+          trap cleanup EXIT
+          key_mode=0
+          if [ "${CONTAINER_SIGN_MODE}" = "key" ]; then
+            key_mode=1
+            [ -n "${CONTAINER_COSIGN_PRIVATE_KEY_BASE64:-}" ] || fail "secrets.CONTAINER_COSIGN_PRIVATE_KEY_BASE64 is missing."
+            [ -n "${CONTAINER_COSIGN_PUBLIC_KEY_BASE64:-}" ] || fail "secrets.CONTAINER_COSIGN_PUBLIC_KEY_BASE64 is missing."
+            printf '%s' "${CONTAINER_COSIGN_PRIVATE_KEY_BASE64}" | base64 --decode > "${work}/cosign.key"
+            printf '%s' "${CONTAINER_COSIGN_PUBLIC_KEY_BASE64}" | base64 --decode > "${work}/cosign.pub"
+            chmod 0600 "${work}/cosign.key" "${work}/cosign.pub"
+            [ -s "${work}/cosign.key" ] && [ -s "${work}/cosign.pub" ] || fail "decoded cosign key files are empty."
+            if [ -n "${CONTAINER_COSIGN_PASSWORD:-}" ]; then
+              export COSIGN_PASSWORD="${CONTAINER_COSIGN_PASSWORD}"
+            fi
+          else
+            [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ] || fail "keyless signing requires GitHub Actions id-token: write (OIDC request env is missing)."
+          fi
+          printf '%s' "${CONTAINER_REGISTRY_TOKEN}" | docker login "${CONTAINER_REGISTRY}" --username "${CONTAINER_REGISTRY_USERNAME}" --password-stdin >/dev/null
+          logged_in=1
+          image_repo="${CONTAINER_REGISTRY}/${CONTAINER_REPOSITORY}"
+          # Immutable tags: refuse if either per-arch destination tag exists.
+          for arch in amd64 arm64; do
+            destination_ref="${image_repo}:${TAG}-${arch}"
+            if docker manifest inspect "$destination_ref" >/dev/null 2>&1; then
+              fail "destination tag already exists: ${destination_ref} (tags are never overwritten)."
+            fi
+          done
+          mkdir -p dist/container-release
+          report_entries="${work}/report-entries.jsonl"
+          : > "$report_entries"
+          for spec in "linux-x86_64:amd64" "linux-aarch64:arm64"; do
+            platform="${spec%%:*}"
+            arch="${spec##*:}"
+            oci="dist/container/pgrust-${VERSION}-${platform}-image.oci.tar"
+            meta="dist/container/pgrust-${VERSION}-${platform}-image-metadata.json"
+            sbom="dist/container/pgrust-${VERSION}-${platform}-container.cdx.json"
+            for artifact in "$oci" "$meta" "$sbom"; do
+              [ -s "$artifact" ] || fail "missing container artifact: ${artifact}"
+            done
+            python3 - "$meta" "$platform" "$arch" "$VERSION" "$COMMIT" "$CONTAINER_BASE_IMAGE" <<'PY' || fail "container image metadata validation failed for ${platform}"
+          import json, re, sys
+
+          meta_path, platform, arch, version, commit, expected_base = sys.argv[1:7]
+          with open(meta_path, encoding="utf-8") as handle:
+              meta = json.load(handle)
+          if meta.get("schema_version") != 1 or meta.get("mode") != "local-container-image-build":
+              raise SystemExit("unexpected metadata schema/mode")
+          if meta.get("local_only") is not True:
+              raise SystemExit("metadata is not marked local_only")
+          if meta.get("pushed") is not False or meta.get("signed") is not False or meta.get("attested") is not False:
+              raise SystemExit("fresh build metadata unexpectedly claims push/sign/attestation")
+          if meta.get("version") != version or meta.get("commit") != commit:
+              raise SystemExit("metadata version/commit mismatch")
+          if meta.get("platform") != f"linux/{arch}" or meta.get("architecture") != arch:
+              raise SystemExit("metadata platform/architecture mismatch")
+          if meta.get("base_image") != expected_base:
+              raise SystemExit("metadata base image mismatch")
+          if meta.get("runtime_non_root") is not True or meta.get("runtime_user") != "postgres":
+              raise SystemExit("image is not the expected non-root postgres runtime")
+          source = meta.get("source_artifact") or {}
+          buildx = meta.get("buildx_metadata") or {}
+          if not re.fullmatch(r"[0-9a-f]{64}", str(source.get("sha256", ""))):
+              raise SystemExit("invalid source_artifact sha256")
+          if not re.fullmatch(r"sha256:[0-9a-f]{64}", str(buildx.get("manifest_digest", ""))):
+              raise SystemExit("invalid buildx manifest digest")
+          PY
+            destination_ref="${image_repo}:${TAG}-${arch}"
+            load_out="$(docker load -i "$oci" 2>&1)"
+            printf '%s\n' "$load_out"
+            local_tag="pgrust-local:${VERSION}-${arch}"
+            docker image inspect "$local_tag" >/dev/null
+            loaded_platform="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$local_tag")"
+            if [ "$loaded_platform" != "linux/${arch}" ]; then
+              fail "loaded image platform ${loaded_platform} does not match expected linux/${arch}."
+            fi
+            docker tag "$local_tag" "$destination_ref"
+            push_out="$(docker push "$destination_ref" 2>&1)"
+            printf '%s\n' "$push_out"
+            digest="$(printf '%s\n' "$push_out" | grep -oE 'digest: sha256:[0-9a-f]{64}' | tail -n 1 | awk '{print $2}' || true)"
+            [ -n "$digest" ] || fail "docker push did not report a sha256 digest for ${destination_ref}."
+            digest_ref="${image_repo}@${digest}"
+            repo_digests="$(docker image inspect --format '{{join .RepoDigests "\n"}}' "$destination_ref" 2>/dev/null || true)"
+            if ! grep -qE "@${digest}$" <<< "$repo_digests"; then
+              fail "pushed digest ${digest} not found in local RepoDigests for ${destination_ref}."
+            fi
+            sign_args=(
+              --image "$digest_ref"
+              --sbom "$sbom"
+              --mode "$CONTAINER_SIGN_MODE"
+              --expected-version "$CONTAINER_COSIGN_VERSION"
+              --cosign "$cosign_bin"
+              --annotation "org.pgrust.release=${TAG}"
+              --annotation "org.pgrust.commit=${COMMIT}"
+              --annotation "org.pgrust.platform=${platform}"
+            )
+            verify_args=(
+              --image "$digest_ref"
+              --sbom "$sbom"
+              --mode "$CONTAINER_SIGN_MODE"
+              --expected-version "$CONTAINER_COSIGN_VERSION"
+              --cosign "$cosign_bin"
+            )
+            if [ "$key_mode" = "1" ]; then
+              sign_args+=(--key "${work}/cosign.key")
+              verify_args+=(--key "${work}/cosign.pub")
+            else
+              identity="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/tags/${TAG}"
+              verify_args+=(--certificate-identity "$identity" --certificate-oidc-issuer "https://token.actions.githubusercontent.com")
+            fi
+            scripts/release/sign_container_image.sh "${sign_args[@]}" | tee "dist/container-release/sign-${platform}.log"
+            scripts/release/verify_container_image_signature.sh "${verify_args[@]}" | tee "dist/container-release/verify-${platform}.log"
+            cp "$sbom" "dist/container-release/"
+            cp "$meta" "dist/container-release/"
+            python3 - "$report_entries" "$platform" "$arch" "$destination_ref" "$digest" "$digest_ref" "$oci" "$sbom" "$meta" "$CONTAINER_SIGN_MODE" <<'PY' || fail "failed to record container release metadata for ${platform}"
+          import hashlib, json, os, sys
+
+          (
+              entries_path,
+              platform,
+              arch,
+              destination_ref,
+              digest,
+              digest_ref,
+              oci_path,
+              sbom_path,
+              meta_path,
+              sign_mode,
+          ) = sys.argv[1:11]
+
+
+          def sha256_file(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as handle:
+                  for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+
+          with open(meta_path, encoding="utf-8") as handle:
+              meta = json.load(handle)
+          entry = {
+              "platform": platform,
+              "architecture": arch,
+              "tag_ref": destination_ref,
+              "digest": digest,
+              "digest_ref": digest_ref,
+              "base_image": meta.get("base_image"),
+              "source_tarball_sha256": (meta.get("source_artifact") or {}).get("sha256"),
+              "image_build_manifest_digest": (meta.get("buildx_metadata") or {}).get("manifest_digest"),
+              "oci_archive": os.path.basename(oci_path),
+              "oci_archive_sha256": sha256_file(oci_path),
+              "oci_archive_bytes": os.path.getsize(oci_path),
+              "container_sbom": os.path.basename(sbom_path),
+              "container_sbom_sha256": sha256_file(sbom_path),
+              "container_sbom_bytes": os.path.getsize(sbom_path),
+              "image_metadata": os.path.basename(meta_path),
+              "image_metadata_sha256": sha256_file(meta_path),
+              "cosign_mode": sign_mode,
+              "signed": True,
+              "sbom_attested": True,
+              "verified": True,
+              "sign_log": f"sign-{platform}.log",
+              "verify_log": f"verify-{platform}.log",
+          }
+          with open(entries_path, "a", encoding="utf-8") as handle:
+              handle.write(json.dumps(entry, sort_keys=True) + "\n")
+          PY
+          done
+          python3 - "$report_entries" "dist/container-release/container-release-report.json" \
+            "$TAG" "$VERSION" "$COMMIT" "$CONTAINER_REGISTRY" "$CONTAINER_REPOSITORY" \
+            "$CONTAINER_SIGN_MODE" "$CONTAINER_BASE_IMAGE" \
+            "${GITHUB_SERVER_URL:-}/${GITHUB_REPOSITORY:-}/actions/runs/${GITHUB_RUN_ID:-}" <<'PY' > dist/container-release/summary.md
+          import json, sys
+
+          (
+              entries_path,
+              report_path,
+              tag,
+              version,
+              commit,
+              registry,
+              repository,
+              sign_mode,
+              base_image,
+              run_url,
+          ) = sys.argv[1:11]
+          with open(entries_path, encoding="utf-8") as handle:
+              images = [json.loads(line) for line in handle if line.strip()]
+          report = {
+              "schema_version": 1,
+              "mode": "release-container-image",
+              "workflow": ".github/workflows/release.yml",
+              "run_url": run_url,
+              "tag": tag,
+              "version": version,
+              "commit": commit,
+              "registry": registry,
+              "repository": repository,
+              "sign_mode": sign_mode,
+              "base_image": base_image,
+              "per_arch_tags": True,
+              "multi_arch_index_created": False,
+              "latest_moved": False,
+              "images": images,
+          }
+          with open(report_path, "w", encoding="utf-8") as handle:
+              json.dump(report, handle, indent=2, sort_keys=True)
+              handle.write("\n")
+          print("### Container release pushed, signed, and verified (owner-enabled)")
+          print("")
+          print(f"- tag: `{tag}` (commit `{commit}`)")
+          print(f"- registry/repository: `{registry}/{repository}`")
+          print(f"- cosign mode: `{sign_mode}`; base image: `{base_image}`")
+          print("- per-arch tags only; no combined multi-arch index and `latest` was not moved.")
+          print("")
+          print("| platform | tag | immutable digest | container SBOM sha256 |")
+          print("| --- | --- | --- | --- |")
+          for image in images:
+              print(
+                  f"| {image['platform']} | `{image['tag_ref']}` | "
+                  f"`{image['digest_ref']}` | `{image['container_sbom_sha256']}` |"
+              )
+          PY
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            cat dist/container-release/summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload container release report, SBOMs, metadata, and verification logs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: container-release-evidence
+          path: dist/container-release
+          if-no-files-found: error
+          retention-days: 14
+
+  attest:
+    name: assemble release assets + attest provenance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    needs: [preflight, supply-chain, build-linux, build-macos]
+    # Least privilege: OIDC + attestations write are granted only to this job;
+    # release creation (contents: write) is separate in the `release` job.
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Download platform release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: dist/release
+          pattern: release-*
+          merge-multiple: true
+      - name: Download validated source SBOM
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: source-sbom
+          path: dist/sbom
+      - name: Assemble aggregate SHA256SUMS + MANIFEST.txt (SBOM validated)
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          COMMIT: ${{ needs.preflight.outputs.commit }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/release dist/sbom
+          sbom="$(find dist/sbom -type f -name "pgrust-${VERSION}-source.cdx.json" -print -quit)"
+          if [ -z "$sbom" ]; then
+            echo "::error title=Source SBOM artifact missing::source-sbom artifact did not contain pgrust-${VERSION}-source.cdx.json." >&2
+            find dist/sbom -maxdepth 4 -type f -print >&2 || true
+            exit 1
+          fi
+          scripts/release/assemble_release_assets.sh \
+            --version "$VERSION" \
+            --tag "$TAG" \
+            --commit "$COMMIT" \
+            --dist-dir dist/release \
+            --sbom "$sbom" \
+            --lockfile Cargo.lock \
+            --platform linux-x86_64 \
+            --platform linux-aarch64 \
+            --platform macos-arm64
+          ls -la dist/release
+          cat dist/release/SHA256SUMS
+          cat dist/release/MANIFEST.txt
+      - name: Verify exact attestation subject paths (fail closed)
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          for subject in \
+            "dist/release/pgrust-${VERSION}-linux-x86_64.tar.gz" \
+            "dist/release/pgrust-${VERSION}-linux-x86_64.tar.gz.sha256" \
+            "dist/release/pgrust-${VERSION}-linux-x86_64.BUILD_INFO.json" \
+            "dist/release/pgrust-${VERSION}-linux-aarch64.tar.gz" \
+            "dist/release/pgrust-${VERSION}-linux-aarch64.tar.gz.sha256" \
+            "dist/release/pgrust-${VERSION}-linux-aarch64.BUILD_INFO.json" \
+            "dist/release/pgrust-${VERSION}-macos-arm64.tar.gz" \
+            "dist/release/pgrust-${VERSION}-macos-arm64.tar.gz.sha256" \
+            "dist/release/pgrust-${VERSION}-macos-arm64.BUILD_INFO.json" \
+            "dist/release/pgrust-${VERSION}-source.cdx.json" \
+            "dist/release/SHA256SUMS" \
+            "dist/release/MANIFEST.txt"; do
+            if [ ! -f "$subject" ]; then
+              echo "::error title=Attestation subject missing::required subject '$subject' is missing; refusing to attest incomplete release assets." >&2
+              exit 1
+            fi
+          done
+      - name: Attest release artifacts, checksums, manifest, and source SBOM
+        id: attest
+        # Pinned to actions/attest-build-provenance v4.2.2 (commit SHA).
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: |
+            dist/release/pgrust-${{ needs.preflight.outputs.version }}-linux-x86_64.tar.gz
+            dist/release/pgrust-${{ needs.preflight.outputs.version }}-linux-x86_64.tar.gz.sha256
+            dist/release/pgrust-${{ needs.preflight.outputs.version }}-linux-x86_64.BUILD_INFO.json
+            dist/release/pgrust-${{ needs.preflight.outputs.version }}-linux-aarch64.tar.gz
+            dist/release/pgrust-${{ needs.preflight.outputs.version }}-linux-aarch64.tar.gz.sha256
+            dist/release/pgrust-${{ needs.preflight.outputs.version }}-linux-aarch64.BUILD_INFO.json
+            dist/release/pgrust-${{ needs.preflight.outputs.version }}-macos-arm64.tar.gz
+            dist/release/pgrust-${{ needs.preflight.outputs.version }}-macos-arm64.tar.gz.sha256
+            dist/release/pgrust-${{ needs.preflight.outputs.version }}-macos-arm64.BUILD_INFO.json
+            dist/release/pgrust-${{ needs.preflight.outputs.version }}-source.cdx.json
+            dist/release/SHA256SUMS
+            dist/release/MANIFEST.txt
+          show-summary: true
+      - name: Upload provenance attestation bundle (workflow evidence)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-attestation-bundle
+          path: ${{ steps.attest.outputs.bundle-path }}
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload assembled release bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-bundle
+          path: dist/release
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: draft GitHub Release (verified SBOM + checksums + provenance)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    needs: [preflight, attest]
+    permissions:
+      contents: write
+      attestations: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Download assembled release bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-bundle
+          path: dist/release
+      - name: Verify SBOM, checksums, and MANIFEST (fail closed)
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          COMMIT: ${{ needs.preflight.outputs.commit }}
+        run: |
+          set -euo pipefail
+          scripts/release/assemble_release_assets.sh \
+            --verify-only \
+            --version "$VERSION" \
+            --tag "$TAG" \
+            --commit "$COMMIT" \
+            --dist-dir dist/release \
+            --sbom "dist/release/pgrust-${VERSION}-source.cdx.json" \
+            --lockfile Cargo.lock \
+            --platform linux-x86_64 \
+            --platform linux-aarch64 \
+            --platform macos-arm64
+      - name: Verify provenance attestations for release subjects (fail closed)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          COMMIT: ${{ needs.preflight.outputs.commit }}
+        run: |
+          set -euo pipefail
+          subjects=(
+            "dist/release/pgrust-${VERSION}-linux-x86_64.tar.gz"
+            "dist/release/pgrust-${VERSION}-linux-x86_64.tar.gz.sha256"
+            "dist/release/pgrust-${VERSION}-linux-x86_64.BUILD_INFO.json"
+            "dist/release/pgrust-${VERSION}-linux-aarch64.tar.gz"
+            "dist/release/pgrust-${VERSION}-linux-aarch64.tar.gz.sha256"
+            "dist/release/pgrust-${VERSION}-linux-aarch64.BUILD_INFO.json"
+            "dist/release/pgrust-${VERSION}-macos-arm64.tar.gz"
+            "dist/release/pgrust-${VERSION}-macos-arm64.tar.gz.sha256"
+            "dist/release/pgrust-${VERSION}-macos-arm64.BUILD_INFO.json"
+            "dist/release/pgrust-${VERSION}-source.cdx.json"
+            "dist/release/SHA256SUMS"
+            "dist/release/MANIFEST.txt"
+          )
+          for subject in "${subjects[@]}"; do
+            if [ ! -f "$subject" ]; then
+              echo "::error title=Missing release subject::'$subject' is missing from release-bundle." >&2
+              exit 1
+            fi
+            gh attestation verify "$subject" \
+              --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-digest "$COMMIT" \
+              --source-ref "refs/tags/$TAG"
+          done
+      - name: Create draft GitHub Release and upload artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          DRAFT: ${{ needs.preflight.outputs.draft }}
+          PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          # Re-running after a draft release already exists fails by design:
+          # delete/replace the draft manually, and never mutate a published
+          # release (tags and artifacts are immutable; see
+          # docs/release/process.md rollback/yank policy).
+          args=(release create "$TAG" --title "pgrust $TAG" --generate-notes)
+          if [ "$DRAFT" = "true" ]; then
+            args+=(--draft)
+          fi
+          if [ "$PRERELEASE" = "true" ]; then
+            args+=(--prerelease)
+          fi
+          if [ ! -f "dist/release/pgrust-${VERSION}-source.cdx.json" ]; then
+            echo "::error title=Source SBOM missing::pgrust-${VERSION}-source.cdx.json must be attached to the draft release." >&2
+            exit 1
+          fi
+          shopt -s nullglob
+          files=(
+            dist/release/pgrust-*.tar.gz
+            dist/release/pgrust-*.tar.gz.sha256
+            dist/release/pgrust-*.BUILD_INFO.json
+            dist/release/pgrust-*-source.cdx.json
+            dist/release/SHA256SUMS
+            dist/release/MANIFEST.txt
+          )
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error title=No release files::nothing to attach." >&2
+            exit 1
+          fi
+          gh "${args[@]}" "${files[@]}"
+
+# Container release status (W213): the owner-gated container jobs above are
+# wired and offline-tested only. Hosted execution still requires the owner to
+# enable GitHub Actions, set the repository variables and registry/cosign
+# secrets listed in docs/release/container-signing.md, and approve a registry;
+# no hosted container build/push/sign/verify has run yet. A combined
+# multi-arch index and publishing digests into the draft release/MANIFEST.txt
+# remain follow-ups; per-arch tags and `container-release-evidence` are
+# recorded without moving `latest`. The root `Dockerfile` source-build path
+# still uses a tag-pinned `RUST_IMAGE` and is not part of this release path.

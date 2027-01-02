@@ -1,0 +1,1687 @@
+name: Experimental live pgrust drills
+
+# EXPERIMENTAL, explicitly gated live drills (NOT production gates, NOT
+# production-support evidence).
+#
+# Weekly + manual workflow that wires the gated experimental pgrust live
+# drills that live-smoke.yml intentionally leaves out:
+#   - self-pitr: experimental pgrust source -> pgrust target self-restore PITR
+#     (--modes self-pitr --experimental-pgrust-pitr; W111/W116/W119/W126);
+#     W153 builds the shared fast-profile artifact with --features
+#     main_main/full and runs self-pitr with --require-library-extensions so
+#     pgcrypto/hstore/uuid-ossp library-backed extension PITR must execute
+#     (fail-closed if the artifact lacks contrib runtime builtins)
+#   - replication: offline scripts/replication/test_replication_drills.sh plus
+#     physical failover with --replica-flavor pgrust --experimental-pgrust-promote
+#     --tls-scram (W125/W127), and a separate gated-default exit-3 check
+#   - sync-rep: offline scripts/replication/test_replication_drills.sh plus
+#     sync_replication_drill.sh default trust path, --tls-scram path, and
+#     pgrust primary -> native PG18 standby cross-flavor path
+#     (W140/W142/W148: TLS/SCRAM, 2PC sync waits, bounded high-load commits,
+#     bounded sustained soak with p50/p95/p99 and standby pause/restart faults;
+#     W150: --cascade primary->s1->s3 cascading walsender async-only boundary
+#     and --promotion-chain rebuild from promoted timeline 2 -> promote to
+#     timeline 3 with copied sync-config reset; W159: --partition-proxy and
+#     --partition-failover partition-triggered failover/split-brain/rejoin/
+#     rebuild chain on trust+TLS paths)
+#   - split-brain: experimental HA split-brain/fencing characterization with
+#     scripts/replication/ha_splitbrain_drill.sh --experimental-split-brain
+#     (W127)
+#   - ha-quorum: experimental disposable single-host quorum+fencing coordinator
+#     characterization (scripts/replication/ha_quorum_drill.sh
+#     --experimental-ha-quorum + perl TCP witness simulation; W163); requires
+#     gated semantics and fail-closed report validation via
+#     scripts/ci/experimental_report.py ha-quorum; not production HA/consensus
+#     evidence and no multi-host/STONITH claim
+#   - ha-auto-failover: experimental disposable single-host automatic failover
+#     state machine characterization (scripts/replication/ha_auto_failover_drill.sh
+#     --experimental-ha-auto-failover; W170): bounded STABLE->SUSPECT->FENCING->
+#     PROMOTING->REJOIN with localhost 3-witness quorum lease+renewal loop,
+#     automatic local process-stop fencing ONLY (fencing_kind=local_process_stop,
+#     not STONITH/production fencing), NO_MAJORITY/stale-epoch/FENCE_UNCONFIRMED
+#     refusals, fence-confirmed-before-promote timeline 1->2, acked-row preserve/
+#     local-only exclude, rebuild/rejoin; fail-closed validation via
+#     scripts/ci/experimental_report.py ha-auto-failover; single-host lab only,
+#     not production HA/failure-detector/consensus evidence
+#   - netns-partition: experimental real kernel Linux network-namespace drill
+#     (scripts/replication/network_partition_drill.sh
+#     --experimental-netns-partition; W167) in a privileged disposable
+#     container built from digest-pinned postgres:18 plus iproute2/iptables/
+#     nftables/procps; real veth + tc netem delay + iptables DROP SyncRep
+#     block/cancel/catch-up, fail-closed validation via
+#     scripts/ci/experimental_report.py netns-partition; single-host
+#     namespaces only, not multi-host/production HA/fencing evidence
+#   - walgen: WALGEN publish fault-injection + offline repair drill
+#     (scripts/ops/walgen_fault_repair_drill.sh, W155/W158) plus offline shim/
+#     drill tests and W152 WALGEN lifecycle regression (--no-promote); the
+#     build artifact carries the compiled one-shot LD_PRELOAD fault shim, and
+#     scripts/ci/experimental_report.py walgen-fault-repair validates the JSON
+#     summary fail-closed (22 PASS stages, exact fault/repair case lists,
+#     experimental/error-return-only markers); W161 adds offline tests for
+#     scripts/ops/filesystem_fault_drill.sh (privileged loop/dm/ext4 live
+#     drill runs locally only; its offline tests are safe in the walgen job)
+#
+# Honesty/gating policy:
+#   - This workflow is opt-in/experimental: failures fail their job, and the
+#     default gates (self-pitr without --experimental-pgrust-pitr; pgrust
+#     physical promotion without --experimental-pgrust-promote) are explicitly
+#     checked to still SKIP/GATE with exit 3.
+#   - The post-container validation step (scripts/ci/experimental_report.py)
+#     fails closed if the experimental runs report SKIP/PASS_WITH_SKIPS instead
+#     of PASS, if the report loses its "not production evidence" marker, or if
+#     the experimental promotion/TLS/HA flags are not the expected ones. SKIPs
+#     are therefore surfaced and never silently hidden as green.
+#   - Reports/logs are uploaded as artifacts and appended to the job summary
+#     with an explicit EXPERIMENTAL / not-production-evidence label.
+#   - This does NOT promote pgrust PITR/promotion/HA to production support;
+#     native PostgreSQL 18 remains the source of truth. PR gates and
+#     live-smoke.yml are unchanged.
+#
+# Trigger schedule: Sunday 04:37 UTC weekly (offset from nightly 03:17,
+# macos 03:47, live-smoke 04:17, linux-regress 05:17) plus workflow_dispatch.
+# Manual dispatch inputs select which drill jobs run (the build job always
+# runs). The workflows have NOT yet been dispatched on GitHub Actions; see
+# docs/production/live-verification.md and the W134 doc addenda for local
+# validation evidence and the remaining hosted-run requirement.
+
+on:
+  schedule:
+    # Sunday 04:37 UTC weekly.
+    - cron: "37 4 * * 0"
+  workflow_dispatch:
+    inputs:
+      self_pitr:
+        description: "Run the experimental self-PITR drill in postgres:18"
+        required: false
+        default: true
+        type: boolean
+      replication:
+        description: "Run offline replication tests + gated TLS/SCRAM pgrust promotion drill"
+        required: false
+        default: true
+        type: boolean
+      sync_rep:
+        description: "Run synchronous replication live drill (trust + TLS/SCRAM + native standby, 2PC, high-load, bounded soak, cascade, promotion chain, partition failover)"
+        required: false
+        default: true
+        type: boolean
+      split_brain:
+        description: "Run the experimental HA split-brain/fencing characterization drill"
+        required: false
+        default: true
+        type: boolean
+      ha_quorum:
+        description: "Run the experimental single-host HA quorum+fencing coordinator characterization drill (witness simulation, gated)"
+        required: false
+        default: true
+        type: boolean
+      ha_auto_failover:
+        description: "Run the experimental single-host automatic failover state machine drill (local process-stop fencing only, gated)"
+        required: false
+        default: true
+        type: boolean
+      netns_partition:
+        description: "Run the experimental real netns/veth/netem/iptables network-partition drill (privileged disposable container, gated)"
+        required: false
+        default: true
+        type: boolean
+      walgen_fault_repair:
+        description: "Run WALGEN fault injection/repair drill + offline tests + lifecycle regression"
+        required: false
+        default: true
+        type: boolean
+      full_matrix:
+        description: "Run opt-in live-drill-matrix build/smoke/sql/isolation on linux/amd64 and linux/arm64 (heavy, experimental)"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: experimental-live-drills-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-artifact:
+    name: build full-feature fast-profile artifact (binaries + share tree)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.96.0
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: experimental-live-drills
+
+      - name: System dependencies (build-essential, pkg-config, libre2-dev, system OpenSSL)
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libre2-dev libssl-dev
+
+      - name: Validate experimental drill scripts syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n scripts/ci/live-pgrust-drills.sh
+          bash -n scripts/ops/pitr_drill.sh
+          bash -n scripts/replication/physical_failover_drill.sh
+          bash -n scripts/replication/ha_splitbrain_drill.sh
+          bash -n scripts/replication/sync_replication_drill.sh
+          bash -n scripts/replication/ha_quorum_drill.sh
+          bash -n scripts/replication/ha_auto_failover_drill.sh
+          bash -n scripts/replication/network_partition_drill.sh
+          perl -c scripts/replication/quorum_witness.pl
+          bash -n scripts/replication/test_replication_drills.sh
+          python3 scripts/replication/test_ha_quorum_report.py
+          python3 scripts/replication/test_netns_partition_report.py
+          python3 scripts/replication/test_ha_auto_failover_report.py
+          bash -n scripts/ops/walgen_fault_repair_drill.sh
+          bash -n scripts/ops/test_walgen_fault_repair_drill.sh
+          bash -n scripts/ops/test_walgen_fault_shim.sh
+          bash -n scripts/ops/filesystem_fault_drill.sh
+          bash -n scripts/ops/test_filesystem_fault_drill.sh
+          python3 -m py_compile scripts/ci/experimental_report.py
+
+      - name: Build pgrust binaries (fast-profile, --features main_main/full)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Full-feature fast-profile build (W153): --features main_main/full
+          # enables contrib runtime builtins (pgcrypto/hstore/uuid-ossp, ...)
+          # required by self-PITR library-backed extension coverage; also
+          # include the read-only pg_controldata / pg_checksums / pg_waldump
+          # CLIs so the experimental artifact carries the documented tool set.
+          cargo build --locked --profile fast-profile \
+            -p main_main -p initdb -p psql \
+            -p pg_controldata_cli -p pg_checksums_cli -p pg_waldump_cli \
+            --features main_main/full
+
+      - name: Stage artifact (binaries + staged share tree)
+        shell: bash
+        run: |
+          set -euo pipefail
+          built="target/fast-profile"
+          stage="$RUNNER_TEMP/pgrust-fast-profile-artifact"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          for bin in postgres initdb psql pg_controldata pg_checksums pg_waldump; do
+            test -x "$built/$bin"
+            cp "$built/$bin" "$stage/$bin"
+          done
+          test -f "$built/share/postgres.bki"
+          # Fail closed if the full-feature build did not stage the extension
+          # controls required by self-PITR --require-library-extensions.
+          for ext in pgcrypto hstore uuid-ossp intagg; do
+            test -f "$built/share/extension/$ext.control"
+          done
+          cp -a "$built/share" "$stage/share"
+          # W158: stage the one-shot WALGEN publish/repair fault shim built
+          # from the same checkout so the postgres:18 drill job needs no
+          # compiler inside the official PG18 image.
+          cc -shared -fPIC -O2 -Wall -Wextra \
+            -o "$stage/walgen_fault_shim.so" \
+            scripts/ops/walgen_fault_shim.c -ldl
+          test -s "$stage/walgen_fault_shim.so"
+          "$stage/postgres" --version
+          "$stage/initdb" --version
+          "$stage/psql" --version
+          "$stage/pg_controldata" --version
+          "$stage/pg_checksums" --version
+          "$stage/pg_waldump" --version
+          test -f "$stage/share/postgres.bki"
+          test -d "$stage/share/timezone"
+          for ext in pgcrypto hstore uuid-ossp intagg; do
+            test -f "$stage/share/extension/$ext.control"
+          done
+          chmod -R a+rX "$stage"
+          chmod a+rx "$stage/postgres" "$stage/initdb" "$stage/psql" \
+            "$stage/pg_controldata" "$stage/pg_checksums" "$stage/pg_waldump"
+          chmod a+r "$stage/walgen_fault_shim.so"
+
+      - name: Upload fast-profile full-feature artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgrust-fast-profile-experimental
+          path: ${{ runner.temp }}/pgrust-fast-profile-artifact
+          if-no-files-found: error
+          retention-days: 14
+
+  walgen:
+    name: WALGEN publish fault-injection + offline repair + lifecycle regression (postgres:18, experimental)
+    needs: build-artifact
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.walgen_fault_repair }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: pgrust-fast-profile-experimental
+          path: ${{ runner.temp }}/pgrust-artifact
+
+      - name: Prepare artifact permissions, shim and disposable output directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          art="$RUNNER_TEMP/pgrust-artifact"
+          out="$RUNNER_TEMP/walgen-out"
+          for bin in postgres initdb psql pg_controldata pg_checksums pg_waldump; do
+            test -f "$art/$bin"
+            chmod a+rx "$art/$bin"
+          done
+          test -f "$art/share/postgres.bki"
+          test -s "$art/walgen_fault_shim.so"
+          chmod a+r "$art/walgen_fault_shim.so"
+          chmod -R a+rX "$art"
+          rm -rf "$out"
+          mkdir -p "$out/work" "$out/logs"
+          chmod 0777 "$out" "$out/work"
+          docker pull postgres:18
+
+      - name: Run offline WALGEN fault shim self-test (compiler available)
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/walgen-out"
+          bash scripts/ops/test_walgen_fault_shim.sh >"$out/test-walgen-fault-shim.log" 2>&1
+          cat "$out/test-walgen-fault-shim.log"
+          grep -q '^PASS: walgen_fault_shim' "$out/test-walgen-fault-shim.log"
+          echo "offline WALGEN fault shim self-test passed"
+
+      - name: Run offline WALGEN fault/repair drill tests in postgres:18 (no server)
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/walgen-out"
+          set +e
+          docker run --rm -i \
+            --user postgres \
+            --network none \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=512m \
+            -e HOME=/tmp \
+            -e TMPDIR=/tmp \
+            -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -w /repo \
+            postgres:18 \
+            bash scripts/ops/test_walgen_fault_repair_drill.sh \
+            >"$out/test-walgen-fault-repair-drill.log" 2>&1
+          rc=$?
+          set -e
+          cat "$out/test-walgen-fault-repair-drill.log"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Offline WALGEN drill tests failed::test_walgen_fault_repair_drill.sh exited $rc in postgres:18"
+            exit "$rc"
+          fi
+          grep -Eq '^test_walgen_fault_repair_drill.sh: 23 passed, 0 failed$' "$out/test-walgen-fault-repair-drill.log"
+          echo "offline WALGEN fault/repair drill tests passed in postgres:18"
+
+      - name: Run offline filesystem fault drill tests (no root/no devices)
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/walgen-out"
+          bash scripts/ops/test_filesystem_fault_drill.sh >"$out/test-filesystem-fault-drill.log" 2>&1
+          cat "$out/test-filesystem-fault-drill.log"
+          grep -Eq '^test_filesystem_fault_drill.sh: 23 passed, 0 failed$' "$out/test-filesystem-fault-drill.log"
+          echo "offline filesystem fault drill tests passed (W161; live loop/dm/ext4 drill is privileged-Docker experimental and not run here)"
+
+      - name: Run live WALGEN publish fault-injection + offline repair drill (postgres:18)
+        shell: bash
+        run: |
+          set -euo pipefail
+          art="$RUNNER_TEMP/pgrust-artifact"
+          out="$RUNNER_TEMP/walgen-out"
+          set +e
+          docker run --rm -i \
+            --user postgres \
+            --network none \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g \
+            -e HOME=/tmp \
+            -e TMPDIR=/tmp \
+            -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -v "$art:/art:ro" \
+            -v "$out:/out:rw" \
+            -w /repo \
+            postgres:18 bash /repo/scripts/ops/walgen_fault_repair_drill.sh \
+              --artifact-dir /art \
+              --pg-checksums /art/pg_checksums \
+              --shim /art/walgen_fault_shim.so \
+              --work-dir /out/work \
+              --evidence-dir /out/live \
+              --json-report /out/walgen-fault-repair.json \
+              --port 55831 >"$out/walgen-fault-repair.log" 2>&1
+          rc=$?
+          set -e
+          cat "$out/walgen-fault-repair.log"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Experimental WALGEN fault/repair drill failed::walgen_fault_repair_drill.sh exited $rc"
+            exit "$rc"
+          fi
+          test -f "$out/walgen-fault-repair.json"
+          test -f "$out/live/summary.txt"
+          test "$(grep -c '^PASS ' "$out/live/summary.txt")" -eq 22
+          grep -q '^WALGEN_FAULT_DRILL_RESULT: PASS$' "$out/live/summary.txt"
+          python3 scripts/ci/experimental_report.py walgen-fault-repair \
+            "$out/walgen-fault-repair.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Run WALGEN lifecycle drill regression in postgres:18 (--no-promote)
+        shell: bash
+        run: |
+          set -euo pipefail
+          art="$RUNNER_TEMP/pgrust-artifact"
+          out="$RUNNER_TEMP/walgen-out"
+          rm -rf "$out/work-lifecycle"
+          mkdir -p "$out/work-lifecycle"
+          chmod 0777 "$out/work-lifecycle"
+          set +e
+          docker run --rm -i \
+            --user postgres \
+            --network none \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g \
+            -e HOME=/tmp \
+            -e TMPDIR=/tmp \
+            -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -v "$art:/art:ro" \
+            -v "$out:/out:rw" \
+            -w /repo \
+            postgres:18 bash /repo/scripts/replication/walgen_lifecycle_drill.sh \
+              --artifact-dir /art \
+              --pg-bin /usr/lib/postgresql/18/bin \
+              --work-dir /out/work-lifecycle \
+              --evidence-dir /out/w152-lifecycle \
+              --primary-port 55481 \
+              --no-promote >"$out/walgen-lifecycle.log" 2>&1
+          rc=$?
+          set -e
+          cat "$out/walgen-lifecycle.log"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=WALGEN lifecycle regression failed::walgen_lifecycle_drill.sh exited $rc"
+            exit "$rc"
+          fi
+          test -f "$out/w152-lifecycle/summary.txt"
+          test "$(grep -c '^PASS ' "$out/w152-lifecycle/summary.txt")" -eq 16
+          grep -q '^WALGEN_DRILL_RESULT: PASS (promotion skipped by --no-promote)$' "$out/w152-lifecycle/summary.txt"
+          echo "WALGEN lifecycle drill regression passed (16 PASS stages, --no-promote; experimental W152 artifact coverage)"
+
+      - name: Upload WALGEN experimental reports and logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: experimental-walgen-report
+          path: ${{ runner.temp }}/walgen-out
+          if-no-files-found: warn
+          retention-days: 30
+
+  self-pitr:
+    name: self-PITR experimental drill (postgres:18, gated)
+    needs: build-artifact
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.self_pitr }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: pgrust-fast-profile-experimental
+          path: ${{ runner.temp }}/pgrust-artifact
+
+      - name: Prepare artifact permissions and disposable output directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          art="$RUNNER_TEMP/pgrust-artifact"
+          out="$RUNNER_TEMP/self-pitr-out"
+          test -x "$art/postgres" || chmod a+rx "$art/postgres"
+          for bin in postgres initdb psql pg_controldata pg_checksums pg_waldump; do
+            test -f "$art/$bin"
+            chmod a+rx "$art/$bin"
+          done
+          test -f "$art/share/postgres.bki"
+          chmod -R a+rX "$art"
+          rm -rf "$out"
+          mkdir -p "$out"
+          chmod 0777 "$out"
+          docker pull postgres:18
+
+      - name: Run offline PITR drill tests in postgres:18 (no server)
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/self-pitr-out"
+          set +e
+          docker run --rm -i \
+            --user postgres \
+            --network none \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=512m \
+            -e HOME=/tmp \
+            -e TMPDIR=/tmp \
+            -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -w /repo \
+            postgres:18 \
+            bash scripts/ops/test_pitr_drill.sh \
+            >"$out/test-pitr-offline.log" 2>&1
+          rc=$?
+          set -e
+          cat "$out/test-pitr-offline.log"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Offline PITR tests failed::test_pitr_drill.sh exited $rc in postgres:18"
+            exit "$rc"
+          fi
+          grep -q 'all pitr_drill tests passed' "$out/test-pitr-offline.log"
+          echo "offline PITR tests passed in postgres:18"
+
+      - name: Verify default self-PITR gate stays explicit SKIP (no experimental flag)
+        shell: bash
+        run: |
+          set -euo pipefail
+          art="$RUNNER_TEMP/pgrust-artifact"
+          out="$RUNNER_TEMP/self-pitr-out"
+          set +e
+          docker run --rm -i \
+            --user postgres \
+            --network none \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g \
+            -e HOME=/tmp \
+            -e TMPDIR=/tmp \
+            -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -v "$art:/art:ro" \
+            -v "$out:/out:rw" \
+            -w /repo \
+            postgres:18 bash -s >"$out/self-pitr-gate.log" 2>&1 <<'CONTAINER'
+          bash /repo/scripts/ci/live-pgrust-drills.sh \
+            --bin-dir /art \
+            --pg-bin /usr/lib/postgresql/18/bin \
+            --modes self-pitr \
+            --timeout 60 \
+            --report /out/self-pitr-gate.md \
+            --json-report /out/self-pitr-gate.json
+          rc=$?
+          chmod 0644 /out/*.md /out/*.json 2>/dev/null || true
+          exit "$rc"
+          CONTAINER
+          rc=$?
+          set -e
+          cat "$out/self-pitr-gate.log"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Self-PITR default gate failed::expected exit 0 (PASS_WITH_SKIPS) without --experimental-pgrust-pitr, got $rc"
+            exit 1
+          fi
+          python3 scripts/ci/experimental_report.py self-pitr-gate \
+            "$out/self-pitr-gate.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Run experimental self-PITR drill (explicit --experimental-pgrust-pitr --require-library-extensions)
+        shell: bash
+        run: |
+          set -euo pipefail
+          art="$RUNNER_TEMP/pgrust-artifact"
+          out="$RUNNER_TEMP/self-pitr-out"
+          set +e
+          docker run --rm -i \
+            --user postgres \
+            --network none \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g \
+            -e HOME=/tmp \
+            -e TMPDIR=/tmp \
+            -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -v "$art:/art:ro" \
+            -v "$out:/out:rw" \
+            -w /repo \
+            postgres:18 bash -s >"$out/self-pitr.log" 2>&1 <<'CONTAINER'
+          bash /repo/scripts/ci/live-pgrust-drills.sh \
+            --bin-dir /art \
+            --pg-bin /usr/lib/postgresql/18/bin \
+            --modes self-pitr \
+            --experimental-pgrust-pitr \
+            --require-library-extensions \
+            --timeout 60 \
+            --report /out/self-pitr-report.md \
+            --json-report /out/self-pitr-report.json
+          rc=$?
+          chmod 0644 /out/*.md /out/*.json 2>/dev/null || true
+          exit "$rc"
+          CONTAINER
+          rc=$?
+          set -e
+          cat "$out/self-pitr.log"
+          if [ -f "$out/self-pitr-report.md" ]; then
+            {
+              echo ""
+              echo "#### Experimental self-PITR harness report (verbatim)"
+              echo ""
+              cat "$out/self-pitr-report.md"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Experimental self-PITR failed::live-pgrust-drills.sh exited $rc"
+            exit "$rc"
+          fi
+          test -f "$out/self-pitr-report.json"
+          python3 scripts/ci/experimental_report.py self-pitr \
+            "$out/self-pitr-report.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload self-PITR experimental reports and logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: experimental-self-pitr-report
+          path: ${{ runner.temp }}/self-pitr-out
+          if-no-files-found: warn
+          retention-days: 30
+
+  replication:
+    name: replication offline tests + experimental TLS/SCRAM promotion (postgres:18, gated)
+    needs: build-artifact
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.replication }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: pgrust-fast-profile-experimental
+          path: ${{ runner.temp }}/pgrust-artifact
+
+      - name: Prepare artifact permissions and disposable output directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          art="$RUNNER_TEMP/pgrust-artifact"
+          out="$RUNNER_TEMP/replication-out"
+          for bin in postgres initdb psql pg_controldata pg_checksums pg_waldump; do
+            test -f "$art/$bin"
+            chmod a+rx "$art/$bin"
+          done
+          test -f "$art/share/postgres.bki"
+          chmod -R a+rX "$art"
+          rm -rf "$out"
+          mkdir -p "$out/work" "$out/logs"
+          chmod 0777 "$out" "$out/work"
+          docker pull postgres:18
+
+      - name: Run offline replication drill tests in postgres:18 (no server)
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/replication-out"
+          set +e
+          docker run --rm -i \
+            --user postgres \
+            --network none \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=512m \
+            -e HOME=/tmp \
+            -e TMPDIR=/tmp \
+            -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -w /repo \
+            postgres:18 \
+            bash scripts/replication/test_replication_drills.sh \
+            >"$out/test-replication-offline.log" 2>&1
+          rc=$?
+          set -e
+          cat "$out/test-replication-offline.log"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Offline replication tests failed::test_replication_drills.sh exited $rc in postgres:18"
+            exit "$rc"
+          fi
+          grep -q 'test_replication_drills.sh: [0-9]* passed, 0 failed' "$out/test-replication-offline.log"
+          echo "offline replication tests passed in postgres:18"
+
+      - name: Verify default pgrust promotion gate stays GATED (exit 3)
+        shell: bash
+        run: |
+          set -euo pipefail
+          art="$RUNNER_TEMP/pgrust-artifact"
+          out="$RUNNER_TEMP/replication-out"
+          set +e
+          docker run --rm -i \
+            --user postgres \
+            --network none \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=1g \
+            -e HOME=/tmp \
+            -e TMPDIR=/tmp \
+            -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -v "$art:/art:ro" \
+            -v "$out:/out:rw" \
+            -w /repo \
+            postgres:18 bash -s >"$out/replication-gate.log" 2>&1 <<'CONTAINER'
+          bash /repo/scripts/replication/physical_failover_drill.sh \
+            --pg-bin /usr/lib/postgresql/18/bin \
+            --pgrust-bin /art \
+            --pgrust-share-dir /art/share \
+            --replica-flavor pgrust \
+            --work-dir /out/work \
+            --report /out/replication-gate.json \
+            --timeout 90
+          rc=$?
+          chmod 0644 /out/*.json 2>/dev/null || true
+          exit "$rc"
+          CONTAINER
+          rc=$?
+          set -e
+          cat "$out/replication-gate.log"
+          if [ "$rc" -ne 3 ]; then
+            echo "::error title=Default pgrust promotion gate failed::expected gated exit 3 without --experimental-pgrust-promote, got $rc"
+            exit 1
+          fi
+          test -f "$out/replication-gate.json"
+          python3 scripts/ci/experimental_report.py replication-gate \
+            "$out/replication-gate.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Run experimental TLS/SCRAM + pgrust promotion drill (explicit flags)
+        shell: bash
+        run: |
+          set -euo pipefail
+          art="$RUNNER_TEMP/pgrust-artifact"
+          out="$RUNNER_TEMP/replication-out"
+          rm -rf "$out/work"
+          mkdir -p "$out/work"
+          chmod 0777 "$out/work"
+          set +e
+          docker run --rm -i \
+            --user postgres \
+            --network none \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=1g \
+            -e HOME=/tmp \
+            -e TMPDIR=/tmp \
+            -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -v "$art:/art:ro" \
+            -v "$out:/out:rw" \
+            -w /repo \
+            postgres:18 bash -s >"$out/replication-tls-scram.log" 2>&1 <<'CONTAINER'
+          bash /repo/scripts/replication/physical_failover_drill.sh \
+            --pg-bin /usr/lib/postgresql/18/bin \
+            --pgrust-bin /art \
+            --pgrust-share-dir /art/share \
+            --replica-flavor pgrust \
+            --experimental-pgrust-promote \
+            --tls-scram \
+            --primary-port 55462 \
+            --replica-port 55463 \
+            --work-dir /out/work \
+            --report /out/replication-tls-scram.json \
+            --timeout 90 \
+            --keep
+          rc=$?
+          # Keep only diagnostic logs; remove generated TLS key/cert/passfile,
+          # data dirs, and report copies from the disposable run dir inside the
+          # container before the mount becomes visible to the host.
+          if [ -d /out/work ]; then
+            mkdir -p /out/logs
+            while IFS= read -r -d '' f; do
+              cp "$f" "/out/logs/$(basename "$f")"
+            done < <(find /out/work -type f -name '*.log' -print0)
+            rm -rf /out/work
+          fi
+          chmod 0755 /out/logs 2>/dev/null || true
+          chmod 0644 /out/logs/* /out/*.json 2>/dev/null || true
+          exit "$rc"
+          CONTAINER
+          rc=$?
+          set -e
+          cat "$out/replication-tls-scram.log"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Experimental TLS/SCRAM pgrust promotion failed::physical_failover_drill.sh exited $rc"
+            exit "$rc"
+          fi
+          test -f "$out/replication-tls-scram.json"
+          python3 scripts/ci/experimental_report.py replication-tls \
+            "$out/replication-tls-scram.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload replication experimental reports and logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: experimental-replication-report
+          path: ${{ runner.temp }}/replication-out
+          if-no-files-found: warn
+          retention-days: 30
+
+  sync-rep:
+    name: synchronous replication live drill (postgres:18, trust + TLS/SCRAM + native standby + soak + cascade + promotion chain, experimental)
+    needs: build-artifact
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.sync_rep }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: pgrust-fast-profile-experimental
+          path: ${{ runner.temp }}/pgrust-artifact
+
+      - name: Prepare artifact permissions and disposable output directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          art="$RUNNER_TEMP/pgrust-artifact"
+          out="$RUNNER_TEMP/sync-rep-out"
+          for bin in postgres initdb psql pg_controldata pg_checksums pg_waldump; do
+            test -f "$art/$bin"
+            chmod a+rx "$art/$bin"
+          done
+          test -f "$art/share/postgres.bki"
+          chmod -R a+rX "$art"
+          rm -rf "$out"
+          mkdir -p "$out/work" "$out/logs"
+          chmod 0777 "$out" "$out/work"
+          docker pull postgres:18
+
+      - name: Run offline replication drill tests in postgres:18 (no server)
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/sync-rep-out"
+          set +e
+          docker run --rm -i \
+            --user postgres \
+            --network none \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=512m \
+            -e HOME=/tmp \
+            -e TMPDIR=/tmp \
+            -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -w /repo \
+            postgres:18 \
+            bash scripts/replication/test_replication_drills.sh \
+            >"$out/test-replication-offline.log" 2>&1
+          rc=$?
+          set -e
+          cat "$out/test-replication-offline.log"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Offline replication tests failed::test_replication_drills.sh exited $rc in postgres:18"
+            exit "$rc"
+          fi
+          grep -q 'test_replication_drills.sh: [0-9]* passed, 0 failed' "$out/test-replication-offline.log"
+          echo "offline replication tests passed in postgres:18"
+
+      - name: Run default trust-path synchronous replication drill
+        shell: bash
+        run: |
+          set -euo pipefail
+          art="$RUNNER_TEMP/pgrust-artifact"
+          out="$RUNNER_TEMP/sync-rep-out"
+          rm -rf "$out/work"
+          mkdir -p "$out/work"
+          chmod 0777 "$out/work"
+          set +e
+          docker run --rm -i \
+            --user postgres \
+            --network none \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g \
+            -e HOME=/tmp \
+            -e TMPDIR=/tmp \
+            -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -v "$art:/art:ro" \
+            -v "$out:/out:rw" \
+            -w /repo \
+            postgres:18 bash -s >"$out/sync-rep-trust.log" 2>&1 <<'CONTAINER'
+          bash /repo/scripts/replication/sync_replication_drill.sh \
+            --pg-bin /usr/lib/postgresql/18/bin \
+            --pgrust-bin /art \
+            --pgrust-share-dir /art/share \
+            --partition-proxy --proxy-delay-ms 20 --proxy-commits 10 \
+            --partition-failover \
+            --cascade --promotion-chain --cascade-port 55455 \
+            --primary-port 55452 \
+            --replica1-port 55453 \
+            --replica2-port 55454 \
+            --work-dir /out/work \
+            --report /out/sync-rep-trust.json \
+            --timeout 90 \
+            --keep
+          rc=$?
+          if [ -d /out/work ]; then
+            mkdir -p /out/logs
+            while IFS= read -r -d '' f; do
+              cp "$f" "/out/logs/trust-$(basename "$f")"
+            done < <(find /out/work -type f -name '*.log' -print0)
+            rm -rf /out/work
+          fi
+          chmod 0755 /out/logs 2>/dev/null || true
+          chmod 0644 /out/logs/* /out/*.json 2>/dev/null || true
+          exit "$rc"
+          CONTAINER
+          rc=$?
+          set -e
+          cat "$out/sync-rep-trust.log"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Default trust-path sync replication drill failed::sync_replication_drill.sh exited $rc"
+            exit "$rc"
+          fi
+          test -f "$out/sync-rep-trust.json"
+          python3 scripts/ci/experimental_report.py sync-rep \
+            "$out/sync-rep-trust.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Run experimental TLS/SCRAM synchronous replication drill
+        shell: bash
+        run: |
+          set -euo pipefail
+          art="$RUNNER_TEMP/pgrust-artifact"
+          out="$RUNNER_TEMP/sync-rep-out"
+          rm -rf "$out/work"
+          mkdir -p "$out/work"
+          chmod 0777 "$out/work"
+          set +e
+          docker run --rm -i \
+            --user postgres \
+            --network none \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g \
+            -e HOME=/tmp \
+            -e TMPDIR=/tmp \
+            -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -v "$art:/art:ro" \
+            -v "$out:/out:rw" \
+            -w /repo \
+            postgres:18 bash -s >"$out/sync-rep-tls.log" 2>&1 <<'CONTAINER'
+          bash /repo/scripts/replication/sync_replication_drill.sh \
+            --pg-bin /usr/lib/postgresql/18/bin \
+            --pgrust-bin /art \
+            --pgrust-share-dir /art/share \
+            --tls-scram --cert-rotation \
+            --partition-proxy --proxy-delay-ms 20 --proxy-commits 10 \
+            --partition-failover \
+            --cascade --promotion-chain --cascade-port 55475 \
+            --primary-port 55472 \
+            --replica1-port 55473 \
+            --replica2-port 55474 \
+            --work-dir /out/work \
+            --report /out/sync-rep-tls.json \
+            --timeout 90 \
+            --keep
+          rc=$?
+          # Keep only diagnostic logs; remove generated TLS key/cert/passfile,
+          # data dirs, and report copies from the disposable run dir inside the
+          # container before the mount becomes visible to the host.
+          if [ -d /out/work ]; then
+            mkdir -p /out/logs
+            while IFS= read -r -d '' f; do
+              cp "$f" "/out/logs/tls-$(basename "$f")"
+            done < <(find /out/work -type f -name '*.log' -print0)
+            rm -rf /out/work
+          fi
+          chmod 0755 /out/logs 2>/dev/null || true
+          chmod 0644 /out/logs/* /out/*.json 2>/dev/null || true
+          exit "$rc"
+          CONTAINER
+          rc=$?
+          set -e
+          cat "$out/sync-rep-tls.log"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Experimental TLS/SCRAM sync replication drill failed::sync_replication_drill.sh exited $rc"
+            exit "$rc"
+          fi
+          test -f "$out/sync-rep-tls.json"
+          python3 scripts/ci/experimental_report.py sync-rep-tls \
+            "$out/sync-rep-tls.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Run cross-flavor pgrust primary -> native PG18 synchronous standby drill
+        shell: bash
+        run: |
+          set -euo pipefail
+          art="$RUNNER_TEMP/pgrust-artifact"
+          out="$RUNNER_TEMP/sync-rep-out"
+          rm -rf "$out/work"
+          mkdir -p "$out/work"
+          chmod 0777 "$out/work"
+          set +e
+          docker run --rm -i \
+            --user postgres \
+            --network none \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g \
+            -e HOME=/tmp \
+            -e TMPDIR=/tmp \
+            -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -v "$art:/art:ro" \
+            -v "$out:/out:rw" \
+            -w /repo \
+            postgres:18 bash -s >"$out/sync-rep-native.log" 2>&1 <<'CONTAINER'
+          bash /repo/scripts/replication/sync_replication_drill.sh \
+            --pg-bin /usr/lib/postgresql/18/bin \
+            --pgrust-bin /art \
+            --pgrust-share-dir /art/share \
+            --replica-flavor native --cascade --promotion-chain --cascade-port 55495 \
+            --primary-port 55492 \
+            --replica1-port 55493 \
+            --replica2-port 55494 \
+            --work-dir /out/work \
+            --report /out/sync-rep-native.json \
+            --timeout 90 \
+            --keep
+          rc=$?
+          if [ -d /out/work ]; then
+            mkdir -p /out/logs
+            while IFS= read -r -d '' f; do
+              cp "$f" "/out/logs/native-$(basename "$f")"
+            done < <(find /out/work -type f -name '*.log' -print0)
+            rm -rf /out/work
+          fi
+          chmod 0755 /out/logs 2>/dev/null || true
+          chmod 0644 /out/logs/* /out/*.json 2>/dev/null || true
+          exit "$rc"
+          CONTAINER
+          rc=$?
+          set -e
+          cat "$out/sync-rep-native.log"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Cross-flavor native sync replication drill failed::sync_replication_drill.sh exited $rc"
+            exit "$rc"
+          fi
+          test -f "$out/sync-rep-native.json"
+          python3 scripts/ci/experimental_report.py sync-rep \
+            "$out/sync-rep-native.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Validate sync-rep soak and cross-flavor evidence (experimental)
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/sync-rep-out"
+          python3 - "$out/sync-rep-trust.json" "$out/sync-rep-tls.json" "$out/sync-rep-native.json" <<'PY'
+          import json, sys
+          paths = {
+              "trust": sys.argv[1],
+              "tls": sys.argv[2],
+              "native": sys.argv[3],
+          }
+          print("### Synchronous replication bounded soak evidence (EXPERIMENTAL — not production evidence)")
+          print("")
+          for label, path in paths.items():
+              with open(path, encoding="utf-8") as handle:
+                  report = json.load(handle)
+              assert report.get("drill") == "sync_replication", label
+              assert report.get("status") == "PASS", label
+              assert report.get("production_supported") is False, label
+              expected_flavor = "native" if label == "native" else "pgrust"
+              assert report.get("replica_flavor") == expected_flavor, (label, report.get("replica_flavor"))
+              soak = report.get("soak", {})
+              assert soak.get("enabled") is True, label
+              assert (soak.get("acked_commits") or 0) >= 1, label
+              assert soak.get("worker_errors") == 0, label
+              assert soak.get("all_rows_present_primary") is True, label
+              assert soak.get("all_rows_present_standby") is True, label
+              assert soak.get("sync_standby_state") == "sync", label
+              assert soak.get("standby_pause_injected") is True, label
+              assert soak.get("standby_restart_injected") is True, label
+              assert (soak.get("queued_waiters_during_pause") or 0) >= 1, label
+              assert (soak.get("queued_waiters_during_restart") or 0) >= 1, label
+              assert soak.get("queued_released") is True, label
+              assert soak.get("statement_timeout_ignored") is True, label
+              assert soak.get("latency_ms_avg", 1e9) <= soak.get("avg_latency_threshold_ms", 0), label
+              cascade = report.get("cascade", {})
+              assert cascade.get("enabled") is True, label
+              assert cascade.get("standby_sync_priority") == 0, label
+              assert cascade.get("standby_sync_state") == "async", label
+              assert cascade.get("sync_names_on_standby_ignored") is True, label
+              assert cascade.get("remote_apply_wait_event") == "SyncRep", label
+              assert cascade.get("cascade_received_while_upstream_replay_paused") is True, label
+              assert cascade.get("dead_cascade_async_commit_acked") is True, label
+              assert cascade.get("caught_up") is True, label
+              assert cascade.get("followed_promotion") is True, label
+              assert (cascade.get("followed_timeline") or 0) >= 2, label
+              assert cascade.get("rows") and cascade.get("checksum"), label
+              if label == "tls":
+                  assert cascade.get("walsender_ssl") is True, label
+                  assert cascade.get("client_ssl_version"), label
+                  assert cascade.get("walsender_tls_version"), label
+                  proxy = report.get("partition_proxy", {})
+                  assert proxy.get("enabled") is True, label
+                  assert proxy.get("streaming_through_proxy") is True, label
+                  assert proxy.get("tls_through_proxy") is True, label
+                  assert proxy.get("freeze_injected") is True, label
+                  assert proxy.get("freeze_wait_event") == "SyncRep", label
+                  assert proxy.get("freeze_acked") is True, label
+                  assert proxy.get("drop_injected") is True, label
+                  assert proxy.get("drop_wait_event") == "SyncRep", label
+                  assert proxy.get("old_primary_writable_while_partitioned") is True, label
+                  assert proxy.get("standby_still_in_recovery") is True, label
+                  assert proxy.get("automatic_failover") is False, label
+                  assert proxy.get("automatic_fencing") is False, label
+                  assert proxy.get("reconnected") is True, label
+                  assert proxy.get("drop_rows") == "500,510,511,512", label
+                  assert (proxy.get("latency_commits") or 0) >= 1, label
+                  assert (proxy.get("latency_ms_p99") or 0) > 0, label
+                  rotation = report.get("cert_rotation", {})
+                  assert rotation.get("enabled") is True, label
+                  assert rotation.get("old_serial") != rotation.get("new_serial"), label
+                  assert rotation.get("old_fingerprint_sha256") != rotation.get("new_fingerprint_sha256"), label
+                  assert rotation.get("peer_new_serial") == rotation.get("new_serial"), label
+                  assert rotation.get("peer_new_fingerprint_sha256") == rotation.get("new_fingerprint_sha256"), label
+                  assert rotation.get("old_connection_preserved") is True, label
+                  assert rotation.get("old_ca_rejected") is True, label
+                  assert rotation.get("standbys_reloaded") is True, label
+                  assert rotation.get("walsender_reconnected") is True, label
+                  assert rotation.get("old_password_rejected") is True, label
+                  assert rotation.get("new_password_accepted") is True, label
+                  assert rotation.get("rows_after_rotation") == "480,481,482", label
+                  assert rotation.get("secret_leak_checked") is True, label
+                  assert rotation.get("secret_leak_found") is False, label
+              chain = report.get("promotion_chain", {})
+              assert chain.get("enabled") is True, label
+              assert chain.get("rebuilt_from_promoted") is True, label
+              assert chain.get("first_timeline") == 2, label
+              assert chain.get("second_timeline") == 3, label
+              assert chain.get("acked_rows") == "700,701,702,703", label
+              assert chain.get("checksum"), label
+              assert chain.get("sync_standby_state") == "sync", label
+              assert chain.get("copied_sync_blocked") is True, label
+              assert chain.get("copied_sync_cleared") is True, label
+              assert chain.get("post_promote_rows") == 2, label
+              if label == "tls":
+                  assert chain.get("walsender_ssl") is True, label
+                  assert chain.get("post_promote_ssl_version"), label
+              pf = report.get("partition_failover", {})
+              if label in ("trust", "tls"):
+                  assert pf.get("enabled") is True, label
+                  assert pf.get("fence_policy") == "unfenced", label
+                  assert pf.get("automatic_failover") is False, label
+                  assert pf.get("automatic_fencing") is False, label
+                  assert pf.get("blocked_wait_event") == "SyncRep", label
+                  assert pf.get("blocked_canceled") is True, label
+                  assert pf.get("blocked_local_commit_after_cancel") is True, label
+                  assert pf.get("old_primary_timeline") == 1, label
+                  assert pf.get("promoted_timeline") == 2, label
+                  assert pf.get("timeline_diverged") is True, label
+                  assert pf.get("acked_rows") == "800,801", label
+                  assert pf.get("promoted_acked_ok") is True, label
+                  assert pf.get("local_only_rows") == "802,810,811", label
+                  assert pf.get("local_only_absent_on_promoted") is True, label
+                  assert pf.get("copied_sync_blocked") is True, label
+                  assert pf.get("copied_sync_cleared") is True, label
+                  assert pf.get("rebuild_basebackup") is True and pf.get("rebuild_verifybackup") is True, label
+                  assert pf.get("rejoin_async_state") == "async", label
+                  assert pf.get("rejoin_timeline_replaced") is True and pf.get("rejoin_caught_up") is True, label
+                  assert pf.get("rejoin_sync_state") == "sync", label
+                  assert pf.get("rejoin_sync_rows") == "820,821,822", label
+                  assert pf.get("second_promotion_timeline") == 3, label
+                  assert pf.get("second_acked_rows") == "800,801,820,821,822", label
+                  assert pf.get("second_promoted_acked_ok") is True, label
+                  assert pf.get("second_post_promote_rows") == 2, label
+                  assert pf.get("second_local_only_absent") is True, label
+                  if label == "tls":
+                      assert pf.get("rejoin_walsender_ssl") is True, label
+                      assert pf.get("rejoin_catchup_tls_version"), label
+                      assert pf.get("second_promote_post_tls_version"), label
+              else:
+                  assert pf.get("enabled") is False, label
+              extra = ""
+              if label == "tls":
+                  proxy = report.get("partition_proxy", {})
+                  rotation = report.get("cert_rotation", {})
+                  extra = ("; partition proxy delay=%sms freeze/drop_waited=%s/%s old_primary_writable=%s standby_in_recovery=%s reconnected=%s rows=%s latency_ms avg/p99=%s/%s; cert rotation serial=%s->%s old_conn_preserved=%s old_ca_rejected=%s standbys_reloaded=%s walsender_reconnected=%s credential_rotated=%s rows=%s secret_leak=%s"
+                           % (proxy.get("delay_ms"), proxy.get("freeze_wait_event"), proxy.get("drop_wait_event"),
+                              proxy.get("old_primary_writable_while_partitioned"), proxy.get("standby_still_in_recovery"),
+                              proxy.get("reconnected"), proxy.get("drop_rows"), proxy.get("latency_ms_avg"),
+                              proxy.get("latency_ms_p99"), rotation.get("old_serial"), rotation.get("peer_new_serial"),
+                              rotation.get("old_connection_preserved"), rotation.get("old_ca_rejected"),
+                              rotation.get("standbys_reloaded"), rotation.get("walsender_reconnected"),
+                              rotation.get("credential_rotated"), rotation.get("rows_after_rotation"),
+                              rotation.get("secret_leak_found")))
+              print("- %s (%s, replica_flavor=%s): acked=%s elapsed=%sms throughput=%s/s latency_ms min=%s avg=%s p50=%s p95=%s p99=%s max=%s; standby pause/restart queued waiters=%s/%s released=%s; all acked rows primary+standby=%s/%s sync_state=%s; worker_errors=%s; cascade async-only priority=%s state=%s rows=%s checksum=%s followed_timeline=%s; promotion chain rebuilt_from_promoted=%s timeline=%s->%s acked=%s checksum=%s copied_sync_blocked=%s cleared=%s%s."
+                    % (label, path, report.get("replica_flavor"), soak.get("acked_commits"),
+                       soak.get("elapsed_ms"), soak.get("commits_per_second"),
+                       soak.get("latency_ms_min"), soak.get("latency_ms_avg"),
+                       soak.get("latency_ms_p50"), soak.get("latency_ms_p95"),
+                       soak.get("latency_ms_p99"), soak.get("latency_ms_max"),
+                       soak.get("queued_waiters_during_pause"), soak.get("queued_waiters_during_restart"),
+                       soak.get("queued_released"), soak.get("all_rows_present_primary"),
+                       soak.get("all_rows_present_standby"), soak.get("sync_standby_state"),
+                       soak.get("worker_errors"), cascade.get("standby_sync_priority"),
+                       cascade.get("standby_sync_state"), cascade.get("rows"),
+                       cascade.get("checksum"), cascade.get("followed_timeline"),
+                       chain.get("rebuilt_from_promoted"), chain.get("first_timeline"),
+                       chain.get("second_timeline"), chain.get("acked_rows"),
+                       chain.get("checksum"), chain.get("copied_sync_blocked"),
+                       chain.get("copied_sync_cleared"), extra))
+          print("")
+          print("- Label: experimental disposable-cluster safety/latency sanity check; **not** a production HA/failover/SLA claim.")
+          PY
+
+      - name: Upload sync-rep experimental reports and logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: experimental-sync-rep-report
+          path: ${{ runner.temp }}/sync-rep-out
+          if-no-files-found: warn
+          retention-days: 30
+
+  ha-quorum:
+    name: experimental HA quorum+fencing coordinator characterization (postgres:18, single-host witness simulation, experimental)
+    needs: build-artifact
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.ha_quorum }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: pgrust-fast-profile-experimental
+          path: ${{ runner.temp }}/pgrust-artifact
+
+      - name: Prepare artifact permissions and disposable output directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          art="$RUNNER_TEMP/pgrust-artifact"
+          out="$RUNNER_TEMP/ha-quorum-out"
+          for bin in postgres initdb; do
+            test -f "$art/$bin"
+            chmod a+rx "$art/$bin"
+          done
+          test -f "$art/share/postgres.bki"
+          chmod -R a+rX "$art"
+          rm -rf "$out"
+          mkdir -p "$out/work" "$out/logs"
+          chmod 0777 "$out" "$out/work"
+          docker pull postgres:18
+
+      - name: Run gated ha-quorum quorum+fencing drill (single-host witness simulation)
+        shell: bash
+        run: |
+          set -euo pipefail
+          art="$RUNNER_TEMP/pgrust-artifact"
+          out="$RUNNER_TEMP/ha-quorum-out"
+          rm -rf "$out/work"
+          mkdir -p "$out/work"
+          chmod 0777 "$out/work"
+          set +e
+          docker run --rm -i \
+            --user postgres \
+            --network none \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g \
+            -e HOME=/tmp \
+            -e TMPDIR=/tmp \
+            -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -v "$art:/art:ro" \
+            -v "$out:/out:rw" \
+            -w /repo \
+            postgres:18 bash -s >"$out/ha-quorum.log" 2>&1 <<'CONTAINER'
+          bash /repo/scripts/replication/ha_quorum_drill.sh \
+            --experimental-ha-quorum \
+            --pg-bin /usr/lib/postgresql/18/bin \
+            --pgrust-bin /art \
+            --pgrust-share-dir /art/share \
+            --primary-port 55452 \
+            --standby-port 55453 \
+            --proxy-port 55456 \
+            --witness1-port 55461 \
+            --witness2-port 55462 \
+            --witness3-port 55463 \
+            --work-dir /out/work \
+            --report /out/ha-quorum.json \
+            --timeout 90 \
+            --keep
+          rc=$?
+          if [ -d /out/work ]; then
+            mkdir -p /out/logs
+            while IFS= read -r -d '' f; do
+              cp "$f" "/out/logs/quorum-$(basename "$f")"
+            done < <(find /out/work -type f -name '*.log' -print0)
+            rm -rf /out/work
+          fi
+          chmod 0755 /out/logs 2>/dev/null || true
+          chmod 0644 /out/logs/* /out/*.json 2>/dev/null || true
+          exit "$rc"
+          CONTAINER
+          rc=$?
+          set -e
+          cat "$out/ha-quorum.log"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Experimental ha-quorum drill failed::ha_quorum_drill.sh exited $rc"
+            exit "$rc"
+          fi
+          test -f "$out/ha-quorum.json"
+          python3 scripts/ci/experimental_report.py ha-quorum \
+            "$out/ha-quorum.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Validate quorum report tamper rejection and offline report tests (experimental)
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ha-quorum-out"
+          python3 scripts/replication/test_ha_quorum_report.py
+          python3 - "$out/ha-quorum.json" <<'PY'
+          import copy, json, subprocess, sys, tempfile
+          report_path = sys.argv[1]
+          with open(report_path, encoding="utf-8") as handle:
+              report = json.load(handle)
+          assert report.get("drill") == "ha_quorum_fencing"
+          tampered = copy.deepcopy(report)
+          tampered["production_supported"] = True
+          tampered["automatic_fencing"] = True
+          with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as handle:
+              json.dump(tampered, handle)
+              bad_path = handle.name
+          proc = subprocess.run(
+              [sys.executable, "scripts/ci/experimental_report.py", "ha-quorum", bad_path],
+              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+          assert proc.returncode == 1, (proc.returncode, proc.stderr)
+          print("### HA quorum report fail-closed validation (EXPERIMENTAL — not production evidence)")
+          print("")
+          print("- Tampered report (production_supported/automatic_fencing=true) correctly rejected with exit 1.")
+          PY
+
+      - name: Upload ha-quorum experimental reports and logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: experimental-ha-quorum-report
+          path: ${{ runner.temp }}/ha-quorum-out
+          if-no-files-found: warn
+          retention-days: 30
+
+  ha-auto-failover:
+    name: experimental automatic failover state machine characterization (postgres:18, local process-stop fencing only, experimental)
+    needs: build-artifact
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.ha_auto_failover }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: pgrust-fast-profile-experimental
+          path: ${{ runner.temp }}/pgrust-artifact
+
+      - name: Prepare artifact permissions and disposable output directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          art="$RUNNER_TEMP/pgrust-artifact"
+          out="$RUNNER_TEMP/ha-auto-failover-out"
+          for bin in postgres initdb; do
+            test -f "$art/$bin"
+            chmod a+rx "$art/$bin"
+          done
+          test -f "$art/share/postgres.bki"
+          chmod -R a+rX "$art"
+          rm -rf "$out"
+          mkdir -p "$out/work" "$out/logs"
+          chmod 0777 "$out" "$out/work"
+          docker pull postgres:18
+
+      - name: Run gated ha-auto-failover state machine drill (single-host witnesses + local process-stop fence)
+        shell: bash
+        run: |
+          set -euo pipefail
+          art="$RUNNER_TEMP/pgrust-artifact"
+          out="$RUNNER_TEMP/ha-auto-failover-out"
+          rm -rf "$out/work"
+          mkdir -p "$out/work"
+          chmod 0777 "$out/work"
+          set +e
+          docker run --rm -i \
+            --user postgres \
+            --network none \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g \
+            -e HOME=/tmp \
+            -e TMPDIR=/tmp \
+            -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -v "$art:/art:ro" \
+            -v "$out:/out:rw" \
+            -w /repo \
+            postgres:18 bash -s >"$out/ha-auto-failover.log" 2>&1 <<'CONTAINER'
+          bash /repo/scripts/replication/ha_auto_failover_drill.sh \
+            --experimental-ha-auto-failover \
+            --pg-bin /usr/lib/postgresql/18/bin \
+            --pgrust-bin /art \
+            --pgrust-share-dir /art/share \
+            --primary-port 55502 \
+            --standby-port 55503 \
+            --proxy-port 55506 \
+            --witness1-port 55511 \
+            --witness2-port 55512 \
+            --witness3-port 55513 \
+            --work-dir /out/work \
+            --report /out/ha-auto-failover.json \
+            --timeout 90 \
+            --keep
+          rc=$?
+          if [ -d /out/work ]; then
+            mkdir -p /out/logs
+            while IFS= read -r -d '' f; do
+              cp "$f" "/out/logs/auto-failover-$(basename "$f")"
+            done < <(find /out/work -type f -name '*.log' -print0)
+            rm -rf /out/work
+          fi
+          chmod 0755 /out/logs 2>/dev/null || true
+          chmod 0644 /out/logs/* /out/*.json 2>/dev/null || true
+          exit "$rc"
+          CONTAINER
+          rc=$?
+          set -e
+          cat "$out/ha-auto-failover.log"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Experimental ha-auto-failover drill failed::ha_auto_failover_drill.sh exited $rc"
+            exit "$rc"
+          fi
+          test -f "$out/ha-auto-failover.json"
+          python3 scripts/ci/experimental_report.py ha-auto-failover \
+            "$out/ha-auto-failover.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Validate auto-failover report tamper rejection and offline report tests (experimental)
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ha-auto-failover-out"
+          python3 scripts/replication/test_ha_auto_failover_report.py
+          python3 - "$out/ha-auto-failover.json" <<'PY'
+          import copy, json, subprocess, sys, tempfile
+          report_path = sys.argv[1]
+          with open(report_path, encoding="utf-8") as handle:
+              report = json.load(handle)
+          assert report.get("drill") == "ha_auto_failover"
+          tampered = copy.deepcopy(report)
+          tampered["production_supported"] = True
+          tampered["stonith_proof"] = True
+          tampered["production_fencing"] = True
+          tampered["fencing_kind"] = "stonith"
+          with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as handle:
+              json.dump(tampered, handle)
+              bad_path = handle.name
+          proc = subprocess.run(
+              [sys.executable, "scripts/ci/experimental_report.py",
+               "ha-auto-failover", bad_path],
+              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+          assert proc.returncode == 1, (proc.returncode, proc.stderr)
+          print("### HA auto-failover report fail-closed validation (EXPERIMENTAL — not production evidence)")
+          print("")
+          print("- Tampered report (production_supported/stonith_proof/production_fencing/fencing_kind=stonith) correctly rejected with exit 1.")
+          PY
+
+      - name: Upload ha-auto-failover experimental reports and logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: experimental-ha-auto-failover-report
+          path: ${{ runner.temp }}/ha-auto-failover-out
+          if-no-files-found: warn
+          retention-days: 30
+
+  netns-partition:
+    name: experimental real netns/veth/netem/iptables network-partition drill (privileged disposable container, experimental)
+    needs: build-artifact
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.netns_partition }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: pgrust-fast-profile-experimental
+          path: ${{ runner.temp }}/pgrust-artifact
+
+      - name: Prepare artifact permissions, output dirs and privileged netns tools image
+        shell: bash
+        run: |
+          set -euo pipefail
+          art="$RUNNER_TEMP/pgrust-artifact"
+          out="$RUNNER_TEMP/netns-partition-out"
+          for bin in postgres initdb; do
+            test -f "$art/$bin"
+            chmod a+rx "$art/$bin"
+          done
+          test -f "$art/share/postgres.bki"
+          chmod -R a+rX "$art"
+          rm -rf "$out"
+          mkdir -p "$out/work" "$out/logs"
+          chmod 0777 "$out" "$out/work"
+          docker build -t pgrust-netns-partition:local \
+            -f scripts/replication/network_partition_image.Dockerfile \
+            scripts/replication
+
+      - name: Run gated real netns/netem/iptables network-partition drill
+        shell: bash
+        run: |
+          set -euo pipefail
+          art="$RUNNER_TEMP/pgrust-artifact"
+          out="$RUNNER_TEMP/netns-partition-out"
+          set +e
+          docker run --rm -i \
+            --privileged \
+            --network none \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g \
+            -e HOME=/tmp \
+            -e TMPDIR=/tmp \
+            -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -v "$art:/art:ro" \
+            -v "$out:/out:rw" \
+            -w /repo \
+            pgrust-netns-partition:local bash -s >"$out/netns-partition.log" 2>&1 <<'CONTAINER'
+          bash /repo/scripts/replication/network_partition_drill.sh \
+            --experimental-netns-partition \
+            --pg-bin /usr/lib/postgresql/18/bin \
+            --pgrust-bin /art \
+            --pgrust-share-dir /art/share \
+            --primary-port 55482 \
+            --standby-port 55483 \
+            --delay-ms 25 \
+            --commits 20 \
+            --block-hold-ms 1000 \
+            --work-dir /out/work \
+            --report /out/netns-partition.json \
+            --timeout 90 \
+            --keep
+          rc=$?
+          if [ -d /out/work ]; then
+            mkdir -p /out/logs
+            while IFS= read -r -d '' f; do
+              cp "$f" "/out/logs/$(basename "$f")"
+            done < <(find /out/work -type f -name '*.log' -print0)
+            rm -rf /out/work
+          fi
+          chmod 0755 /out/logs 2>/dev/null || true
+          chmod 0644 /out/logs/* /out/*.json 2>/dev/null || true
+          exit "$rc"
+          CONTAINER
+          rc=$?
+          set -e
+          cat "$out/netns-partition.log"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Experimental netns partition drill failed::network_partition_drill.sh exited $rc"
+            exit "$rc"
+          fi
+          test -f "$out/netns-partition.json"
+          python3 scripts/ci/experimental_report.py netns-partition \
+            "$out/netns-partition.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Validate netns partition report tamper rejection and offline report tests (experimental)
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/netns-partition-out"
+          python3 scripts/replication/test_netns_partition_report.py
+          python3 - "$out/netns-partition.json" <<'PY'
+          import copy, json, subprocess, sys, tempfile
+          report_path = sys.argv[1]
+          with open(report_path, encoding="utf-8") as handle:
+              report = json.load(handle)
+          assert report.get("drill") == "netns_partition"
+          tampered = copy.deepcopy(report)
+          tampered["production_supported"] = True
+          tampered["automatic_failover"] = True
+          tampered["feasibility"]["netem"] = False
+          with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as handle:
+              json.dump(tampered, handle)
+              bad_path = handle.name
+          proc = subprocess.run(
+              [sys.executable, "scripts/ci/experimental_report.py", "netns-partition", bad_path],
+              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+          assert proc.returncode == 1, (proc.returncode, proc.stderr)
+          print("### Netns partition report fail-closed validation (EXPERIMENTAL — not production evidence)")
+          print("")
+          print("- Tampered report (production_supported/automatic_failover=true, feasibility.netem=false) correctly rejected with exit 1.")
+          PY
+
+      - name: Upload netns-partition experimental report and logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: experimental-netns-partition-report
+          path: ${{ runner.temp }}/netns-partition-out
+          if-no-files-found: warn
+          retention-days: 30
+
+  split-brain:
+    name: HA split-brain/fencing characterization (postgres:18, experimental)
+    needs: build-artifact
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.split_brain }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: pgrust-fast-profile-experimental
+          path: ${{ runner.temp }}/pgrust-artifact
+
+      - name: Prepare artifact permissions and disposable output directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          art="$RUNNER_TEMP/pgrust-artifact"
+          out="$RUNNER_TEMP/split-brain-out"
+          for bin in postgres initdb psql pg_controldata pg_checksums pg_waldump; do
+            test -f "$art/$bin"
+            chmod a+rx "$art/$bin"
+          done
+          test -f "$art/share/postgres.bki"
+          chmod -R a+rX "$art"
+          rm -rf "$out"
+          mkdir -p "$out/work" "$out/logs"
+          chmod 0777 "$out" "$out/work"
+          docker pull postgres:18
+
+      - name: Run experimental split-brain/fencing drill (explicit --experimental-split-brain)
+        shell: bash
+        run: |
+          set -euo pipefail
+          art="$RUNNER_TEMP/pgrust-artifact"
+          out="$RUNNER_TEMP/split-brain-out"
+          set +e
+          docker run --rm -i \
+            --user postgres \
+            --network none \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g \
+            -e HOME=/tmp \
+            -e TMPDIR=/tmp \
+            -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -v "$art:/art:ro" \
+            -v "$out:/out:rw" \
+            -w /repo \
+            postgres:18 bash -s >"$out/ha-splitbrain.log" 2>&1 <<'CONTAINER'
+          bash /repo/scripts/replication/ha_splitbrain_drill.sh \
+            --experimental-split-brain \
+            --pg-bin /usr/lib/postgresql/18/bin \
+            --pgrust-bin /art \
+            --pgrust-share-dir /art/share \
+            --old-primary-port 55452 \
+            --promoted-port 55453 \
+            --rebuilt-port 55454 \
+            --cascade-port 55455 \
+            --work-dir /out/work \
+            --report /out/ha-splitbrain.json \
+            --timeout 90 \
+            --keep
+          rc=$?
+          # Keep only diagnostic logs; remove data dirs and report copy from
+          # the disposable run dir before the mount becomes visible to the host.
+          if [ -d /out/work ]; then
+            mkdir -p /out/logs
+            while IFS= read -r -d '' f; do
+              cp "$f" "/out/logs/$(basename "$f")"
+            done < <(find /out/work -type f -name '*.log' -print0)
+            rm -rf /out/work
+          fi
+          chmod 0755 /out/logs 2>/dev/null || true
+          chmod 0644 /out/logs/* /out/*.json 2>/dev/null || true
+          exit "$rc"
+          CONTAINER
+          rc=$?
+          set -e
+          cat "$out/ha-splitbrain.log"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Experimental split-brain drill failed::ha_splitbrain_drill.sh exited $rc"
+            exit "$rc"
+          fi
+          test -f "$out/ha-splitbrain.json"
+          python3 scripts/ci/experimental_report.py split-brain \
+            "$out/ha-splitbrain.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload split-brain experimental report and logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: experimental-split-brain-report
+          path: ${{ runner.temp }}/split-brain-out
+          if-no-files-found: warn
+          retention-days: 30
+
+  # -------------------------------------------------------------------------
+  # W204: code-defined platform x mode drill matrix
+  # -------------------------------------------------------------------------
+  full-matrix-plan:
+    name: live drill matrix offline plan (amd64+arm64 check/plan/dry-run)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Validate matrix tests and offline plans (no Docker)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n scripts/ci/live-drill-matrix.sh scripts/ci/test_live_drill_matrix.sh
+          bash scripts/ci/test_live_drill_matrix.sh
+          scripts/ci/live-drill-matrix.sh --check
+          scripts/ci/live-drill-matrix.sh --plan
+          scripts/ci/live-drill-matrix.sh --dry-run --platform linux/amd64 --modes build,smoke,sql,isolation
+          scripts/ci/live-drill-matrix.sh --dry-run --platform linux/arm64 --modes upgrade,backup,soak
+          echo "W204 matrix is locally validated/dry-run only; hosted Actions disabled (HTTP 422), no hosted run claimed." >> "$GITHUB_STEP_SUMMARY"
+
+  full-matrix:
+    name: live drill matrix ${{ matrix.platform }} (opt-in experimental build/smoke/sql/isolation)
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.full_matrix }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux/amd64, linux/arm64]
+    env:
+      PGRUST_LINUX_BUILD_IMAGE: rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663
+      PGRUST_LINUX_POSTGRES_IMAGE: postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Prepare disposable artifacts directory
+        shell: bash
+        run: mkdir -p "$RUNNER_TEMP/live-drill-matrix-artifacts"
+      - name: Run matrix build/smoke/sql/isolation (digest-pinned Docker)
+        shell: bash
+        run: |
+          set -euo pipefail
+          scripts/ci/live-drill-matrix.sh --platform "${{ matrix.platform }}" \
+            --modes build,smoke,sql,isolation \
+            --artifacts-dir "$RUNNER_TEMP/live-drill-matrix-artifacts" \
+            --timeout 7200
+      - name: Upload matrix reports and artifacts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: live-drill-matrix-${{ matrix.platform == 'linux/amd64' && 'amd64' || 'arm64' }}
+          path: |
+            ${{ runner.temp }}/live-drill-matrix-artifacts
+          if-no-files-found: warn
+          retention-days: 30

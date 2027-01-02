@@ -1,0 +1,795 @@
+# pgrust alerting baseline (Prometheus alerting-rule format v1).
+#
+# HONESTY / SOURCE CONTRACT
+# -------------------------
+# pgrust ships NO always-on built-in Prometheus exporter for SQL metrics, NO
+# SQL-backed /metrics endpoint, and NO bundled Grafana dashboards. The opt-in
+# pgrust.instance_aux mTLS listener serves a native read-only /metrics endpoint
+# for pgrust_instance_aux_* gauges (off by default, trusted client cert
+# required); the deploy/monitoring/ files configure external components that an
+# operator must run:
+#
+#   1. Prometheus (up{job="pgrust"}) scraping postgres_exporter as job pgrust.
+#   2. node_exporter for node_* (filesystem/inodes/systemd/host memory) and the
+#      textfile collector (--collector.textfile.directory) that reads the
+#      watcher's pgrust_watcher.prom and the aux bridge's pgrust_aux_bridge.prom.
+#   3. postgres_exporter with
+#      --extend.query-path=deploy/monitoring/postgres_exporter.yml (custom SQL
+#      queries; see deploy/monitoring/metrics_queries.sql) emitting the SQL-
+#      backed pgrust_* metrics named below.
+#   4. pgrust_metrics_watcher.sh (or .py) writing a Prometheus textfile
+#      atomically: healthcheck exit code, crash/log-derived counters,
+#      admission-stats NOTICE gauges, drill report exit codes/timestamps,
+#      disk usage, and TLS certificate expiry.
+#   5. pgrust_aux_bridge.sh (or .py) performing a read-only mTLS GET of
+#      pgrust.instance_aux /v1/status and writing pgrust_instance_aux_*
+#      metrics atomically; pgrust-aux-bridge.service/.timer are an example.
+#      Alternatively scrape the opt-in aux listener's native read-only mTLS
+#      GET /metrics endpoint directly with Prometheus tls_config; it emits the
+#      same pgrust_instance_aux_* alert gauges.
+#
+# Metric names beginning with "pgrust_" are contract metrics and have concrete
+# configured sources in the configs/wrappers shipped in deploy/monitoring/.
+# Rules stay silent when the source is not deployed or has not produced a
+# sample yet (for example the aux bridge without instance_aux=on, no admission
+# stats NOTICE run yet, no drill report has been written, or replication is not
+# configured).
+# node_* and up are standard Prometheus/node_exporter metrics.
+#
+# Concrete metric sources by alert family
+# ---------------------------------------
+#   pgrust_healthcheck_exit_code
+#       Gauge 0 healthy / 1 degraded / 2 unhealthy / 3 usage/execution error,
+#       from pgrust_metrics_watcher.sh running healthcheck.sh --json.
+#   pgrust_instance_aux_ready, pgrust_instance_aux_fenced,
+#   pgrust_instance_aux_crash_restart
+#       Gauges from the opt-in mTLS pgrust.instance_aux native GET /metrics or
+#       from pgrust_aux_bridge.sh/.py scraping /v1/status (probes.ready.ok,
+#       fenced, crash_restart). Requires pgrust.instance_aux=on and a trusted
+#       monitoring client cert; on bridge scrape failure the bridge writes
+#       pgrust_instance_aux_up 0 and pgrust_instance_aux_ready 0.
+#   pgrust_crash_log_events_total{source="crashes_jsonl|supervisor_log|server_log|journal"}
+#       Counter from pgrust_metrics_watcher.sh reading supervisor crashes.jsonl
+#       and scanning logs for "was terminated by signal", "all server processes
+#       terminated; reinitializing", "shutting down due to startup process
+#       failure", and supervisor "crash: child pid " lines.
+#   pgrust_memory_watchdog_tier_events_total{tier="80|90|95",source="..."}
+#       Counter from watcher log scan of
+#       "memory watchdog: memory use N% of limit crossed the T% tier: ..."
+#       (tiers derive from pgrust.memory_watchdog_threshold; default 80/90/95).
+#   pgrust_memory_governor_refused_total{source="..."}
+#       Counter from watcher log scan of "memory governor refused ...".
+#   pgrust_memory_cancel_events_total{kind="cancel|session_terminate",source="..."}
+#       Counter from watcher log scan of "canceling the statement holding the
+#       most memory", "canceling the statement furthest past its fair share",
+#       "canceling the largest holder", or "terminating the session of pid".
+#   pgrust_connections_current, pgrust_connections_max
+#       Gauges from postgres_exporter (pgrust_connections query: client backend
+#       count and current_setting('max_connections')).
+#   pgrust_admission_gate_waiters
+#       Gauge from postgres_exporter (pg_stat_activity rows with
+#       wait_event_type='Extension' AND wait_event='MaxActiveQueries').
+#   pgrust_connection_queue_depth
+#       Gauge from the watcher parsing `pgrust: admission stats` NOTICE log
+#       lines (queued=...) into pgrust_connection_queue_depth (alias:
+#       pgrust_admission_queue_depth); also emits
+#       pgrust_admission_active_queries and diagnostic admission-stats gauges.
+#       Requires an operator to run `psql -c 'pgrust: admission stats'`
+#       periodically through the watcher's log/journal pipeline; metric is
+#       absent until a NOTICE line has been observed.
+#   pgrust_connection_queue_timeouts_total{source="..."}
+#       Counter from watcher log scan of "connection admission queue: timeout
+#       after N ms".
+#   pgrust_checksum_failures_total{datname="..."}
+#       Counter from postgres_exporter pgrust_checksum_failures query on
+#       pg_stat_database.checksum_failures (NULL rows skipped; pgrust initdb
+#       enables data checksums by default).
+#   pgrust_replication_lag_seconds{application_name="..."}
+#       Gauge from postgres_exporter pgrust_replication_lag query (max
+#       pg_stat_replication replay_lag seconds per application_name; NULL->0).
+#   pgrust_replication_streaming_standbys, pgrust_replication_expected_standbys
+#       Gauges from postgres_exporter pgrust_replication query. Edit the literal
+#       0 in deploy/monitoring/postgres_exporter.yml to the expected standby
+#       count to enable the broken rule (0 disables it).
+#   pgrust_wal_receiver_connected
+#       Gauge from postgres_exporter pgrust_wal_receiver query; emitted only on a
+#       standby (1 streaming / 0 not streaming), absent on a primary.
+#   pgrust_wal_archiver_failing
+#       Gauge from postgres_exporter pgrust_wal_archiver query (1 when
+#       archive_mode != off and last_failed_time is newer than last_archived_time
+#       or no success exists yet).
+#   pgrust_slow_query_log_events_total{source="..."}
+#       Counter from watcher log scan of "duration: N ms" lines (requires
+#       log_min_duration_statement >= 0 or log_duration, reload/restart SIGHUP).
+#   pgrust_active_queries_over_60s
+#       Gauge from postgres_exporter pgrust_active_queries query on
+#       pg_stat_activity (active client queries >60s, excluding own pid).
+#   pgrust_tls_cert_expiry_timestamp_seconds{cert="server|aux"}
+#       Gauge Unix epoch expiry from watcher --tls-cert NAME=PATH (openssl x509
+#       -enddate). 0 means unreadable/unparseable and will trip the critical rule.
+#       Also available from instance_aux tls.*.not_after or healthcheck --ssl-cert.
+#   pgrust_backup_last_exit_code, pgrust_backup_last_success_timestamp_seconds,
+#   pgrust_restore_drill_last_exit_code,
+#   pgrust_restore_drill_last_success_timestamp_seconds,
+#   pgrust_pitr_drill_last_exit_code,
+#   pgrust_pitr_drill_last_success_timestamp_seconds
+#       Gauges from watcher report ingestion (--backup-report/--report-dir etc.)
+#       parsing scripts/ops/backup_logical.sh ("backup complete:"),
+#       restore_drill.sh ("RESTORE_DRILL_OK"), pitr_drill.sh ("PITR_DRILL_OK"),
+#       and wrapper EXIT_CODE=N lines. Reports are written by the operator's
+#       schedule wrapper (see deploy/monitoring/README.md); metrics are absent
+#       until a report is seen, so alerts stay silent if reports are not wired.
+#
+# Thresholds are VPS baselines: tune mountpoints and thresholds to the workload
+# and backup cadence. See deploy/monitoring/README.md and
+# docs/runbooks/observability.md for deployment, SQL, log patterns, dashboard
+# layout, and response steps.
+
+groups:
+  - name: pgrust-availability
+    rules:
+      # Source: Prometheus scrape of the postgres_exporter job named pgrust
+      # (deploy/monitoring/README.md example scrape config). External exporter.
+      - alert: PgrustInstanceDown
+        expr: up{job="pgrust"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          service: pgrust
+        annotations:
+          summary: "pgrust scrape target is down"
+          description: >-
+            Prometheus has failed to scrape the pgrust exporter job (up == 0)
+            for 2 minutes. Verify the server process, systemd/supervisor state,
+            socket/listener, and logs. This rule requires an external exporter.
+
+      # Source: pgrust_metrics_watcher.sh running healthcheck.sh --json and
+      # writing pgrust_healthcheck_exit_code to the node_exporter textfile.
+      # Metric is absent if watcher/healthcheck is not deployed.
+      - alert: PgrustHealthcheckUnhealthy
+        expr: pgrust_healthcheck_exit_code >= 2
+        for: 2m
+        labels:
+          severity: critical
+          service: pgrust
+        annotations:
+          summary: "pgrust health check is unhealthy (exit 2)"
+          description: >-
+            deploy/monitoring/healthcheck.sh reported at least one critical
+            check (process missing, socket/TCP not accepting, SELECT 1 failed,
+            data directory not writable, disk/inode threshold, certificate
+            expiry, or enabled optional probe failure). Run the health check
+            manually for detail; do not restart a looping server blindly.
+
+      - alert: PgrustHealthcheckDegraded
+        expr: pgrust_healthcheck_exit_code == 1
+        for: 15m
+        labels:
+          severity: warning
+          service: pgrust
+        annotations:
+          summary: "pgrust health check is degraded (exit 1)"
+          description: >-
+            healthcheck.sh has reported a warning for 15 minutes (disk/inode
+            warning threshold, replica lag warning, archiver warning, or
+            expiring certificate). Investigate before it becomes critical.
+
+      # Source: node_exporter systemd collector (external, Linux systemd).
+      - alert: PgrustSystemdUnitFailed
+        expr: node_systemd_unit_state{name="pgrust.service",state="failed"} == 1
+        for: 1m
+        labels:
+          severity: critical
+          service: pgrust
+        annotations:
+          summary: "pgrust systemd unit is in failed state"
+          description: >-
+            systemd reports pgrust.service failed. This follows Restart=on-failure
+            exhaustion (StartLimitBurst=10 in 300s) or an operator stop/failure.
+            Fix the root cause, then reset-failed before starting.
+
+      # Source: native aux GET /metrics or pgrust_aux_bridge.sh GET /v1/status
+      # probes.ready.ok (or ready probe HTTP 503 / bridge scrape failure ->
+      # pgrust_instance_aux_up 0 and ready 0). Requires opt-in
+      # pgrust.instance_aux=on, mTLS client certs, and either a direct
+      # Prometheus scrape or the bridge timer/service from
+      # deploy/monitoring/README.md.
+      - alert: PgrustInstanceAuxNotReady
+        expr: pgrust_instance_aux_ready == 0
+        for: 2m
+        labels:
+          severity: critical
+          service: pgrust
+        annotations:
+          summary: "pgrust instance aux ready probe is failing"
+          description: >-
+            The instance aux /v1/status probes.ready.ok is false (or the ready
+            probe returns HTTP 503) for 2 minutes. Check fenced state, liveness
+            commits, write wedge, hot standby, and WAL receiver lag.
+
+      # Source: native aux GET /metrics or pgrust_aux_bridge.sh GET /v1/status
+      # field "fenced". Requires opt-in mTLS instance_aux metrics.
+      - alert: PgrustInstanceFenced
+        expr: pgrust_instance_aux_fenced == 1
+        for: 1m
+        labels:
+          severity: critical
+          service: pgrust
+        annotations:
+          summary: "pgrust instance is fenced"
+          description: >-
+            The instance aux reports fenced=true (fence_reason in /v1/status).
+            The server refuses client connections until the lifecycle
+            controller unfences/promotes it; verify the fence reason.
+
+      # Source: native aux GET /metrics or pgrust_aux_bridge.sh ext.ha_lease_*
+      # fields (present only when pgrust.ha_lease_file HA is configured).
+      - alert: PgrustHALeaseInvalid
+        expr: pgrust_instance_aux_ha_lease_valid == 0
+        for: 1m
+        labels:
+          severity: critical
+          service: pgrust
+        annotations:
+          summary: "pgrust HA lease is invalid or expired"
+          description: >-
+            The instance aux reports the HA leader lease as invalid/expired/
+            fenced (ha_lease_block label and fence_reason in /v1/status). Check
+            pgrust-ha supervisor, etcd quorum, fencing outcome and lease state
+            file freshness; do not bypass fencing manually.
+
+      # Source: native aux GET /metrics or pgrust_aux_bridge.sh ext.ha_lease_*
+      # fields (present only when pgrust.ha_lease_file HA is configured).
+      - alert: PgrustHALeaseExpiring
+        expr: pgrust_instance_aux_ha_lease_valid == 1 and pgrust_instance_aux_ha_lease_remaining_ms < 2000
+        for: 30s
+        labels:
+          severity: warning
+          service: pgrust
+        annotations:
+          summary: "pgrust HA lease is close to local expiry"
+          description: >-
+            The instance aux HA lease has less than 2 seconds remaining before
+            the local fence deadline. Check pgrust-ha supervisor renewals, etcd
+            reachability/quorum, request timeouts and clock freshness before
+            the primary fences itself.
+
+  - name: pgrust-crash-recovery
+    rules:
+      # Source: pgrust_metrics_watcher.sh over <artifact-dir>/crashes.jsonl,
+      # supervisor.log, server run logs, and optional journalctl --journal-unit.
+      # Counter labels carry source="crashes_jsonl|supervisor_log|server_log|journal".
+      - alert: PgrustCrashRestartLogged
+        expr: increase(pgrust_crash_log_events_total[15m]) > 0
+        labels:
+          severity: critical
+          service: pgrust
+        annotations:
+          summary: "pgrust crash/restart event logged"
+          description: >-
+            A crash or restart line was logged in the last 15 minutes:
+            "was terminated by signal", "all server processes terminated;
+            reinitializing", "shutting down due to startup process failure",
+            or a new supervisor crash artifact. Capture the newest crash JSON,
+            last log, core, and dmesg before restart loops overwrite context.
+
+      # Source: native aux GET /metrics or pgrust_aux_bridge.sh GET /v1/status
+      # "crash_restart" (fatal_error flag). Requires opt-in mTLS aux metrics.
+      - alert: PgrustAuxReportsCrashRestart
+        expr: pgrust_instance_aux_crash_restart == 1
+        for: 1m
+        labels:
+          severity: critical
+          service: pgrust
+        annotations:
+          summary: "pgrust instance aux reports crash_restart"
+          description: >-
+            /v1/status reports crash_restart=true (the postmaster supervisor is
+            recovering from a fatal error or crash restart). Treat as a crash
+            bug: preserve logs and artifacts and capture /v1/status.
+
+  - name: pgrust-capacity-disk
+    rules:
+      # Source: node_exporter filesystem collector (external).
+      # Adjust mountpoint to the filesystem holding PGDATA (and duplicate for
+      # WAL/log/artifact filesystems if they are separate mounts).
+      - alert: PgrustDiskSpaceHigh
+        expr: >-
+          100 * (1 - node_filesystem_avail_bytes{mountpoint="/var/lib/pgrust"}
+          / node_filesystem_size_bytes{mountpoint="/var/lib/pgrust"}) > 80
+        for: 5m
+        labels:
+          severity: warning
+          service: pgrust
+        annotations:
+          summary: "pgrust data filesystem >80% used"
+          description: >-
+            Filesystem for /var/lib/pgrust is over 80% used for 5 minutes.
+            Check df -h and df -i for PGDATA, pg_wal, logs, artifacts, and core
+            files. Do not delete WAL/data files manually; archive or expand.
+
+      - alert: PgrustDiskSpaceCritical
+        expr: >-
+          100 * (1 - node_filesystem_avail_bytes{mountpoint="/var/lib/pgrust"}
+          / node_filesystem_size_bytes{mountpoint="/var/lib/pgrust"}) > 90
+        for: 2m
+        labels:
+          severity: critical
+          service: pgrust
+        annotations:
+          summary: "pgrust data filesystem >90% used"
+          description: >-
+            Filesystem for /var/lib/pgrust is over 90% used. Stop nonessential
+            load, grow the volume, rotate/remove old rotated logs/artifacts/
+            cores, and archive/remove WAL only through supported procedures.
+            Watch for "No space left on device" and crash loops.
+
+      - alert: PgrustInodesHigh
+        expr: >-
+          100 * (1 - node_filesystem_files_free{mountpoint="/var/lib/pgrust"}
+          / node_filesystem_files{mountpoint="/var/lib/pgrust"}) > 80
+        for: 5m
+        labels:
+          severity: warning
+          service: pgrust
+        annotations:
+          summary: "pgrust data filesystem inodes >80% used"
+          description: >-
+            Inode usage for /var/lib/pgrust is over 80%. Check df -i; small
+            files, temp relations, WAL segments, or logs may be consuming inodes.
+
+      - alert: PgrustInodesCritical
+        expr: >-
+          100 * (1 - node_filesystem_files_free{mountpoint="/var/lib/pgrust"}
+          / node_filesystem_files{mountpoint="/var/lib/pgrust"}) > 90
+        for: 2m
+        labels:
+          severity: critical
+          service: pgrust
+        annotations:
+          summary: "pgrust data filesystem inodes >90% used"
+          description: >-
+            Inode exhaustion is imminent on /var/lib/pgrust; new files/WAL can
+            fail even with free bytes. Grow the filesystem or remove expired
+            logs/artifacts/cores (never live data or WAL).
+
+  - name: pgrust-memory
+    rules:
+      # Source: pgrust_metrics_watcher.sh parsing
+      # "memory watchdog: memory use N% of limit crossed the T% tier:" lines
+      # into pgrust_memory_watchdog_tier_events_total{tier,source}.
+      - alert: PgrustMemoryPressure
+        expr: increase(pgrust_memory_watchdog_tier_events_total[10m]) > 0
+        labels:
+          severity: warning
+          service: pgrust
+        annotations:
+          summary: "pgrust memory watchdog crossed a tier"
+          description: >-
+            The memory watchdog logged memory use crossing a threshold tier
+            (default 80/90/95% of pgrust.memory_watchdog_limit, cgroup v2
+            memory.max, or physical memory) in the last 10 minutes. Inspect
+            the watchdog log lines and memory broker/account views; reduce load
+            or raise host memory if sustained.
+
+      - alert: PgrustMemoryPressureCritical
+        expr: increase(pgrust_memory_watchdog_tier_events_total{tier=~"90|95"}[10m]) > 0
+        labels:
+          severity: critical
+          service: pgrust
+        annotations:
+          summary: "pgrust memory watchdog crossed 90/95% tier"
+          description: >-
+            Memory use crossed the 90% or 95% watchdog tier (default tiers).
+            This is the danger zone for query cancellations and kernel OOM
+            kills; identify the largest statements via memory broker views or
+            pg_stat_activity, and shed load. Adjust tier labels if
+            pgrust.memory_watchdog_threshold was changed.
+
+      # Source: pgrust_metrics_watcher.sh parsing
+      # "memory governor refused ..." log lines into
+      # pgrust_memory_governor_refused_total{source}.
+      - alert: PgrustMemoryGovernorRefusing
+        expr: increase(pgrust_memory_governor_refused_total[10m]) > 0
+        labels:
+          severity: warning
+          service: pgrust
+        annotations:
+          summary: "pgrust memory governor refused allocations"
+          description: >-
+            The memory governor logged refused allocations in the last 10
+            minutes (log line: "memory watchdog: memory governor refused ...").
+            This precedes statement failures/cancels; check memory pressure and
+            the largest memory holders.
+
+      # Source: pgrust_metrics_watcher.sh parsing cancel/termination log
+      # lines into pgrust_memory_cancel_events_total{kind,source}.
+      - alert: PgrustMemoryQueryCanceled
+        expr: increase(pgrust_memory_cancel_events_total[10m]) > 0
+        labels:
+          severity: critical
+          service: pgrust
+        annotations:
+          summary: "pgrust canceled a statement for memory pressure"
+          description: >-
+            A running statement was canceled by the memory watchdog/ladder
+            (pgrust.memory_cancel_threshold, default 90%, or the ladder R6
+            cancel), failing with an out-of-memory class error (SQLSTATE 53200).
+            Capture the watchdog log line naming the victim pid and memory
+            holders; reduce concurrency or memory-heavy queries.
+
+      # Source: node_exporter memory collector (external). On cgroup-limited
+      # hosts replace with cgroup memory.current/memory.max metrics from
+      # cAdvisor or a node_exporter textfile collector.
+      - alert: PgrustHostMemoryLow
+        expr: node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes < 0.10
+        for: 5m
+        labels:
+          severity: warning
+          service: pgrust
+        annotations:
+          summary: "host available memory below 10%"
+          description: >-
+            Host MemAvailable is below 10% for 5 minutes. Check pgrust memory
+            watchdog logs, cgroup limits, and other processes; the kernel OOM
+            killer can take down the whole server process.
+
+      - alert: PgrustHostMemoryCritical
+        expr: node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes < 0.05
+        for: 2m
+        labels:
+          severity: critical
+          service: pgrust
+        annotations:
+          summary: "host available memory below 5%"
+          description: >-
+            Host MemAvailable is below 5%; OOM kill risk is high. Shed load
+            immediately and capture dmesg/journal OOM evidence if a kill occurs.
+
+  - name: pgrust-connections
+    rules:
+      # Source: postgres_exporter custom query pgrust_connections
+      # (pg_stat_activity client backend count, max_connections) from
+      # deploy/monitoring/postgres_exporter.yml.
+      - alert: PgrustConnectionsHigh
+        expr: >-
+          pgrust_connections_current / pgrust_connections_max > 0.80
+          and pgrust_connections_max > 0
+        for: 5m
+        labels:
+          severity: warning
+          service: pgrust
+        annotations:
+          summary: "pgrust connections above 80% of max_connections"
+          description: >-
+            Current connections are over 80% of max_connections for 5 minutes.
+            Inspect pg_stat_activity for idle/idle-in-transaction sessions and
+            pooler behavior, and review max_active_queries /
+            connection_queue_size if configured.
+
+      - alert: PgrustConnectionsCritical
+        expr: >-
+          pgrust_connections_current / pgrust_connections_max > 0.90
+          and pgrust_connections_max > 0
+        for: 2m
+        labels:
+          severity: critical
+          service: pgrust
+        annotations:
+          summary: "pgrust connections above 90% of max_connections"
+          description: >-
+            Connection slots are nearly exhausted. New clients may fail with
+            SQLSTATE 53300 or queue (if connection_queue_size > 0). Stop
+            connection leaks/retry storms; remember superuser_reserved_connections.
+
+      # Source: postgres_exporter custom query pgrust_admission_gate on
+      # pg_stat_activity where wait_event_type='Extension' AND
+      # wait_event='MaxActiveQueries'.
+      - alert: PgrustAdmissionGateWaiting
+        expr: pgrust_admission_gate_waiters > 0
+        for: 5m
+        labels:
+          severity: warning
+          service: pgrust
+        annotations:
+          summary: "pgrust admission gate has waiters"
+          description: >-
+            Transactions are queued at the max_active_queries admission gate
+            for 5 minutes (pg_stat_activity wait_event_type='Extension',
+            wait_event='MaxActiveQueries'). Long transactions or a low gate
+            limit are throttling admission; inspect active sessions and
+            idle-in-transaction sessions.
+
+      # Source: watcher log scan of `pgrust: admission stats` NOTICE lines
+      # ("| connection_queue queued=N ...") into pgrust_connection_queue_depth.
+      # Requires an operator psql command scheduled into logs/journal; metric
+      # is absent until a NOTICE is observed (the watcher preserves the latest
+      # value in state across restarts). Queue timeouts are separately counted
+      # from logs (pgrust_connection_queue_timeouts_total).
+      - alert: PgrustConnectionQueueWaiting
+        expr: pgrust_connection_queue_depth > 0
+        for: 2m
+        labels:
+          severity: warning
+          service: pgrust
+        annotations:
+          summary: "pgrust connection admission queue is non-empty"
+          description: >-
+            One or more clients are parked in the D6 connection admission queue
+            for 2 minutes. Check connection churn, max_connections, and slow
+            transaction completion; queue waiters fail on
+            connection_queue_timeout.
+
+      - alert: PgrustConnectionQueueTimeouts
+        expr: increase(pgrust_connection_queue_timeouts_total[5m]) > 0
+        labels:
+          severity: critical
+          service: pgrust
+        annotations:
+          summary: "pgrust connection admission queue timed out"
+          description: >-
+            At least one connection hit connection_queue_timeout (default
+            5000 ms) and failed with SQLSTATE 53300 in the last 5 minutes.
+            Correlate with connection_queue logs and active transaction duration.
+
+  - name: pgrust-reliability
+    rules:
+      # Source: postgres_exporter custom query pgrust_checksum_failures from
+      # pg_stat_database.checksum_failures (NULL rows skipped; data checksums
+      # are on by default with pgrust initdb).
+      - alert: PgrustChecksumFailure
+        expr: increase(pgrust_checksum_failures_total[5m]) > 0
+        labels:
+          severity: critical
+          service: pgrust
+        annotations:
+          summary: "pgrust checksum verification failure"
+          description: >-
+            pg_stat_database.checksum_failures increased for database
+            {{ $labels.datname }}. This indicates storage/page corruption or
+            a bug; preserve logs ("page verification failed, calculated
+            checksum ..." or "invalid page in block ...") and do not enable
+            ignore_checksum_failure. Restore from a verified backup if needed.
+
+      # Source: postgres_exporter custom query pgrust_wal_archiver from
+      # pg_stat_archiver/archive_mode.
+      - alert: PgrustWalArchiverFailing
+        expr: pgrust_wal_archiver_failing == 1
+        for: 5m
+        labels:
+          severity: critical
+          service: pgrust
+        annotations:
+          summary: "pgrust WAL archiving is failing"
+          description: >-
+            pg_stat_archiver shows a failed archive attempt newer than the last
+            success while archive_mode is enabled. Check archive_command,
+            disk space, permissions, and log lines "archive command failed" /
+            "archive command was terminated by signal"; WAL retention will grow
+            until archiving succeeds.
+
+      # Source: postgres_exporter custom query pgrust_replication_lag from
+      # pg_stat_replication.replay_lag. Applicable only with a configured standby.
+      - alert: PgrustReplicationLagHigh
+        expr: pgrust_replication_lag_seconds > 30
+        for: 2m
+        labels:
+          severity: warning
+          service: pgrust
+        annotations:
+          summary: "pgrust replication replay lag >30s"
+          description: >-
+            Standby {{ $labels.application_name }} replay lag is over 30s for
+            2 minutes according to pg_stat_replication.replay_lag. Check
+            network throughput, standby I/O/recovery, and WAL generation rate.
+
+      - alert: PgrustReplicationLagCritical
+        expr: pgrust_replication_lag_seconds > 300
+        for: 5m
+        labels:
+          severity: critical
+          service: pgrust
+        annotations:
+          summary: "pgrust replication replay lag >300s"
+          description: >-
+            Standby {{ $labels.application_name }} replay lag exceeds 300s.
+            Investigate replication break, standby disk pressure/recovery, or
+            a long-running query on the standby. Failover readiness is at risk.
+
+      # Source: postgres_exporter custom query pgrust_replication
+      # (streaming standbys vs expected_standbys literal; 0 disables).
+      - alert: PgrustReplicationBroken
+        expr: >-
+          pgrust_replication_streaming_standbys
+          < pgrust_replication_expected_standbys
+          and pgrust_replication_expected_standbys > 0
+        for: 2m
+        labels:
+          severity: critical
+          service: pgrust
+        annotations:
+          summary: "pgrust has fewer streaming standbys than expected"
+          description: >-
+            pg_stat_replication reports fewer streaming standbys than the
+            exporter's expected count. Check walsender state, pg_hba/network,
+            replication slots, and standby logs. Replication is in-tree but
+            production failover validation is tracked as G3.
+
+      # Source: postgres_exporter custom query pgrust_wal_receiver (emitted
+      # only when pg_is_in_recovery(); absent on a primary).
+      - alert: PgrustWalReceiverDown
+        expr: pgrust_wal_receiver_connected == 0
+        for: 2m
+        labels:
+          severity: critical
+          service: pgrust
+        annotations:
+          summary: "pgrust standby WAL receiver not streaming"
+          description: >-
+            On a configured standby, pg_stat_wal_receiver.status is not
+            'streaming' for 2 minutes (or the view is empty). Check primary
+            connectivity, primary_conninfo (do not paste it: it can contain a
+            password), WAL sender, and standby logs.
+
+      # Source: pgrust_metrics_watcher.sh parsing backup_logical.sh report
+      # files (--backup-report/--report-dir) into pgrust_backup_last_exit_code
+      # and pgrust_backup_last_success_timestamp_seconds. Reports are written by
+      # the operator wrapper in deploy/monitoring/README.md; metrics stay absent
+      # (and these rules silent) until a report is configured/seen.
+      - alert: PgrustBackupFailed
+        expr: pgrust_backup_last_exit_code != 0
+        labels:
+          severity: critical
+          service: pgrust
+        annotations:
+          summary: "pgrust backup job failed"
+          description: >-
+            The latest backup/dump run exited non-zero (from the watcher's
+            parsed backup report). Inspect the backup log and fix before the
+            next retention window; verify an existing good backup is available.
+
+      - alert: PgrustBackupStale
+        expr: time() - pgrust_backup_last_success_timestamp_seconds > 26 * 3600
+        for: 10m
+        labels:
+          severity: critical
+          service: pgrust
+        annotations:
+          summary: "no successful pgrust backup in 26h"
+          description: >-
+            The last successful backup timestamp is more than 26 hours old
+            (adjust to your schedule). Data safety is at risk; check backup
+            job scheduling, credentials, disk space, and logs. Requires the
+            watcher + report file wiring in deploy/monitoring/README.md.
+
+      - alert: PgrustRestoreDrillFailed
+        expr: pgrust_restore_drill_last_exit_code != 0
+        labels:
+          severity: critical
+          service: pgrust
+        annotations:
+          summary: "pgrust restore drill failed"
+          description: >-
+            The latest restore drill exited non-zero (from the watcher's
+            parsed restore report). A backup that has not been restored is
+            unverified; record RTO/RPO and re-run the drill per
+            docs/runbooks/backup-restore-pitr.md after fixing.
+
+      - alert: PgrustRestoreDrillStale
+        expr: time() - pgrust_restore_drill_last_success_timestamp_seconds > 8 * 86400
+        for: 30m
+        labels:
+          severity: warning
+          service: pgrust
+        annotations:
+          summary: "no successful pgrust restore drill in 8 days"
+          description: >-
+            Restore drills are overdue (threshold assumes a weekly drill).
+            Schedule a disposable restore drill against native PostgreSQL 18
+            and record the result. Requires the watcher + report wiring; metric
+            is absent until a successful restore-drill report is parsed.
+
+      # Source: pgrust_metrics_watcher.sh parsing pitr_drill.sh report files
+      # (--pitr-drill-report/--report-dir) into pgrust_pitr_drill_last_exit_code
+      # and pgrust_pitr_drill_last_success_timestamp_seconds. See
+      # deploy/monitoring/README.md for the report wrapper; absent until wired.
+      - alert: PgrustPITRDrillFailed
+        expr: pgrust_pitr_drill_last_exit_code != 0
+        labels:
+          severity: critical
+          service: pgrust
+        annotations:
+          summary: "pgrust PITR drill failed"
+          description: >-
+            The latest PITR drill (pitr_drill.sh) exited non-zero. Recovery
+            capability is unverified; preserve the report/logs (re-run with
+            --keep for diagnostics), fix the cause, and re-run the native
+            PostgreSQL 18 reference drill per
+            docs/runbooks/backup-restore-pitr.md before relying on PITR.
+
+      - alert: PgrustPITRDrillStale
+        expr: time() - pgrust_pitr_drill_last_success_timestamp_seconds > 92 * 86400
+        for: 30m
+        labels:
+          severity: warning
+          service: pgrust
+        annotations:
+          summary: "no successful pgrust PITR drill in 92 days"
+          description: >-
+            No successful PITR drill report has been parsed for roughly a
+            quarter (adjust threshold to your cadence). Schedule a disposable
+            recovery drill with --basebackup or fresh pg_basebackup against
+            native PostgreSQL 18, record measured RTO/RPO, and ensure the
+            watcher report path is configured. Metric is absent until wired.
+
+  - name: pgrust-tls-and-queries
+    rules:
+      # Source: pgrust_metrics_watcher.sh --tls-cert NAME=PATH running
+      # openssl x509 -enddate into pgrust_tls_cert_expiry_timestamp_seconds{cert}.
+      # Also available from instance_aux /metrics or /v1/status tls.*.not_after
+      # via native scrape or pgrust_aux_bridge
+      # (pgrust_instance_aux_tls_not_after_timestamp_seconds) or healthcheck
+      # --ssl-cert; pg_stat_ssl has ciphers only.
+      - alert: PgrustTLSCertExpiringSoon
+        expr: >-
+          pgrust_tls_cert_expiry_timestamp_seconds - time() < 14 * 86400
+        for: 1h
+        labels:
+          severity: warning
+          service: pgrust
+        annotations:
+          summary: "pgrust TLS certificate expires within 14 days"
+          description: >-
+            Certificate {{ $labels.cert }} expires in less than 14 days.
+            Renew and reload certificates (pgrust.instance_aux_cert_file /
+            pgrust.instance_aux_key_file for the aux endpoint, or
+            ssl_cert_file / ssl_key_file for client TLS; SIGHUP/reload as
+            supported). Check the openssl certificate chain and hostname.
+
+      - alert: PgrustTLSCertExpiringCritical
+        expr: >-
+          pgrust_tls_cert_expiry_timestamp_seconds - time() < 3 * 86400
+        for: 10m
+        labels:
+          severity: critical
+          service: pgrust
+        annotations:
+          summary: "pgrust TLS certificate expires within 3 days"
+          description: >-
+            Certificate {{ $labels.cert }} expires in less than 3 days. Renew
+            and install it now; clients/controllers will fail to connect after
+            expiry.
+
+      # Source: pgrust_metrics_watcher.sh parsing "duration: N ms" log lines
+      # into pgrust_slow_query_log_events_total{source}. Requires
+      # log_min_duration_statement >= 0 (default -1 disables). pg_stat_statements
+      # is an optional in-tree contrib for dashboards, not a log source.
+      - alert: PgrustSlowQueriesLogged
+        expr: increase(pgrust_slow_query_log_events_total[10m]) > 10
+        labels:
+          severity: warning
+          service: pgrust
+        annotations:
+          summary: "pgrust slow query log events >10 in 10m"
+          description: >-
+            More than 10 statements exceeded log_min_duration_statement in the
+            last 10 minutes. Inspect the logged "duration: N ms  statement: ..."
+            lines, pg_stat_activity, and pg_stat_statements if enabled. Tune the
+            threshold to your SLO; check for missing indexes or lock waits.
+
+      # Source: postgres_exporter custom query pgrust_active_queries on
+      # pg_stat_activity (state='active', pid <> pg_backend_pid(), >60 seconds).
+      - alert: PgrustLongRunningQueries
+        expr: pgrust_active_queries_over_60s > 0
+        for: 5m
+        labels:
+          severity: warning
+          service: pgrust
+        annotations:
+          summary: "pgrust has active queries running >60s"
+          description: >-
+            At least one active client query has run longer than 60 seconds for
+            5 minutes. Inspect pg_stat_activity for query, wait_event_type,
+            wait_event, and state; check lock waits, memory waits, and query
+            plans. Use statement_timeout/idle_in_transaction_session_timeout or
+            cancel the session only after preserving evidence.

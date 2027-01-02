@@ -122,6 +122,54 @@ fn a_laid_out_partition_over_its_whole_region_has_no_room() {
 }
 
 #[test]
+fn short_slice_images_are_noops_and_a_full_merge_fails_without_appending() {
+    let mut buf = region(RowStore::bytes(8, 32, 2));
+    let s =
+        unsafe { RowStore::open(buf.as_mut_ptr() as *mut u8, buf.len() * 8, 2, 32) }.expect("room");
+    let ranges = (s.part_range(0), s.part_range(1));
+    assert_eq!(s.append_slice(0, &[]), Some(0));
+    assert_eq!(s.append_slice(1, &[1, 2, 3, 4, 5, 6, 7]), Some(0));
+    assert_eq!(
+        (s.len, s.part_range(0), s.part_range(1)),
+        (0, ranges.0, ranges.1)
+    );
+
+    // A full leader slice refuses a partial with rows on top of it, changing neither store.
+    let mut leader_buf = region(RowStore::bytes(8, 32, 2));
+    let leader = unsafe {
+        RowStore::open(
+            leader_buf.as_mut_ptr() as *mut u8,
+            leader_buf.len() * 8,
+            2,
+            32,
+        )
+    }
+    .expect("room");
+    while leader.append(0, &row(&[1])).is_some() {}
+    let full = leader.part_range(0);
+    let mut partial_buf = region(RowStore::bytes(2, 32, 2));
+    let partial = unsafe {
+        RowStore::open(
+            partial_buf.as_mut_ptr() as *mut u8,
+            partial_buf.len() * 8,
+            2,
+            32,
+        )
+    }
+    .expect("room");
+    partial.append(0, &row(&[2])).expect("room");
+    partial.append(1, &row(&[3])).expect("room");
+    assert!(!leader.room_for(partial));
+    let (len, rebase) = (leader.len, [99u32; 2]);
+    let mut rebase = rebase;
+    assert!(!leader.merge_from(partial, &mut rebase));
+    assert_eq!(
+        (leader.len, leader.part_range(0), partial.len, rebase),
+        (len, full, 2, [99, 99])
+    );
+}
+
+#[test]
 fn three_partials_merge_with_their_offsets_rebased() {
     let mut leader = region(RowStore::bytes(96, 32, 4));
     let l =
@@ -248,4 +296,30 @@ fn a_small_build_hashes_at_one_eighth_load_and_a_tight_region_keeps_the_seven_ei
         "a region short of 1/8 degrades to the 7/8 table it holds"
     );
     assert_eq!(HashBuild::table_cap_for(12), 1024);
+}
+
+#[test]
+fn a_dense_partition_keeps_its_own_cap_below_the_power_of_two_table_ceiling() {
+    let total = 32 << 10;
+    let mut buf = region(total);
+    let p = buf.as_mut_ptr() as *mut u8;
+    unsafe { HashAgg::arm(p, total as u32) };
+    let b = unsafe { HashBuild::at_share(p, BUILD_PARTITION) };
+    assert_eq!(b.cap, 2046);
+    assert!(
+        b.cap > HashBuild::table_cap_of(total as u32),
+        "the dense entry cap is not a power-of-two table ceiling"
+    );
+    assert_eq!(
+        b.max_cap(),
+        b.cap,
+        "a partition's zeroing bound is its dense cap"
+    );
+    for k in 0..128i32 {
+        assert!(b.insert(k * 7, k as i64));
+    }
+    b.clear();
+    assert_eq!((b.len, b.cap, b.max_cap()), (0, 2046, 2046));
+    assert!(b.hash_in_place(), "the cleared partition still hashes");
+    assert_eq!(b.max_cap(), HashBuild::table_cap_of(b.region));
 }

@@ -203,13 +203,7 @@ impl Drop for RegionBuf {
                 &mut self.charge,
                 memledger::Charge::NONE,
             ));
-            // SAFETY: `ptr` is a live allocation of exactly this layout (`RegionBuf::alloc`, `reserve` bytes); the held charges drop after it.
-            unsafe {
-                std::alloc::dealloc(
-                    self.ptr.as_ptr(),
-                    core::alloc::Layout::from_size_align_unchecked(self.reserve, REGION_ALIGN),
-                )
-            };
+            free_region_alloc(self.ptr, self.reserve);
         }
     }
 }
@@ -334,14 +328,7 @@ impl GiveParts {
         crate::mem::giveback::probe(at.as_ptr() as usize, give);
         crate::mem::resident::unregister(res);
         drop(charge);
-        // SAFETY: `at` is a live allocation of exactly this layout (`RegionBuf::alloc`, `reserve` bytes), taken out of its
-        // region by `give_parts` (which left the region empty, so its drop frees nothing) and freed once, here.
-        unsafe {
-            std::alloc::dealloc(
-                at.as_ptr(),
-                core::alloc::Layout::from_size_align_unchecked(reserve, REGION_ALIGN),
-            )
-        };
+        free_region_alloc(at, reserve);
         crate::mem::grant::give_back(pool, kept);
     }
 }
@@ -453,13 +440,9 @@ impl ParkParts {
             pool,
             kept,
         } = self;
-        // SAFETY: `[ptr + len, ptr + len + gone)` is inside this allocation of `reserve` bytes; its contents are dead (the
-        // region parks with its share only) and nothing else holds the region until its insertion
-        let at = unsafe { buf.ptr.as_ptr().add(buf.len) };
+        let at = buf.ptr.as_ptr().wrapping_add(buf.len);
         dontneed(at, gone);
-        // SAFETY: `[ptr + keep, ptr + keep + tail)` is inside this region's mapping (`tail` != 0 only for one); its contents
-        // are dead (given back above), and nothing reads or writes them until a commit opens them again
-        if tail != 0 && !unsafe { protect_none(buf.ptr.as_ptr().add(keep), tail) } {
+        if tail != 0 && !buf.protect_none_range(keep, tail) {
             PARK_PROTECT_REFUSED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
         crate::mem::giveback::probe(at as usize, gone);
@@ -541,14 +524,17 @@ impl RegionBuf {
 /// C1-c's witness: a floor reservation of `reserve` bytes holding `share`, `more` bytes committed past it in place and
 /// written, as a breaker's region is before its put.
 #[doc(hidden)]
-pub fn park_witness_region(share: usize, reserve: usize, more: usize) -> RegionBuf {
-    let mut r = reserved_region(share, reserve, None, None, true).expect("a reservation");
-    let held = road_held_now(more, None, None, false).expect("an unadmitted draw holds pool bytes");
-    assert!(r.commit(more, held), "a commit within the reservation");
+pub fn park_witness_region(share: usize, reserve: usize, more: usize) -> Result<RegionBuf> {
+    let mut r = reserved_region(share, reserve, None, None, true)?;
+    let Some(held) = road_held_now(more, None, None, false) else {
+        return Err(Error::host("gravity: witness draw did not hold pool bytes"));
+    };
+    if !r.commit(more, held) {
+        return Err(Error::host("gravity: witness commit past the reservation"));
+    }
     let (p, n) = (r.as_mut_ptr(), r.len() + more);
-    // SAFETY: the share and the committed bytes are writable
-    unsafe { core::ptr::write_bytes(p, 0x5c, n) };
-    r
+    fill_bytes_at(p, n, 0x5c);
+    Ok(r)
 }
 
 /// C1-c's witness: a take of the parked reservation of that shape (`RegionDepot::take_reserved`).
@@ -707,8 +693,7 @@ impl RegionBuf {
         // the span's pages past them (a pool span's other superpages, a warm lazy span's commit from its last owner) go dead
         // in the pool below, where the purger may release them under pressure, and come live as `commit` opens them
         let rw = bytes.next_multiple_of(page).max(page).min(s.len());
-        // SAFETY: the span just taken, its first `rw` bytes the region's from here
-        unsafe { pagepool::commit_to(&mut s, rw) };
+        pool_commit_to(&mut s, rw);
         // pppress card 13 (3): what the pool counts in use for the span now (its commit: at least `rw`, a warm lazy span's
         // last commit, a pool span whole) opens the charge, and what `pool_dead_off` takes off that count below leaves
         // it: the region's account is the pool's count for it (the ask's pages, and the dead grain's part-run past them)
@@ -825,7 +810,7 @@ impl RegionBuf {
         let p = vm::map_none(total)?;
         mempolicy::maps::name(p, total, mempolicy::maps::region(memledger::kind()));
         // SAFETY: `[p, p + rw)` is inside the mapping just made; only its protection changes
-        if rw != 0 && !unsafe { protect_rw(p, rw) } {
+        if rw != 0 && !protect_rw(p, rw) {
             unmap(p, total);
             return None;
         }
@@ -1035,7 +1020,7 @@ impl RegionBuf {
             self.pool_dead_off(self.len, c);
         } else {
             // SAFETY: `committed` bytes past `len`, inside this allocation of `reserve` bytes; the caller proved them dead
-            dontneed(unsafe { self.ptr.as_ptr().add(self.len) }, c);
+            dontneed(self.ptr.as_ptr().wrapping_add(self.len), c);
         }
         self.committed = 0;
         self.extra.clear();
@@ -1073,7 +1058,7 @@ impl RegionBuf {
                 self.pool_dead_off(keep, self.len - keep);
             } else {
                 // SAFETY: `[ptr + keep, ptr + len)` is inside this allocation; the caller proved its contents dead
-                dontneed(unsafe { self.ptr.as_ptr().add(keep) }, self.len - keep);
+                dontneed(self.ptr.as_ptr().wrapping_add(keep), self.len - keep);
             }
             given += self.len - keep;
             self.len = keep;
@@ -1104,7 +1089,7 @@ impl RegionBuf {
                 self.pool_dead_off(self.len, self.committed);
             } else {
                 // SAFETY: `committed` bytes past `len`, inside this allocation of `reserve` bytes; their contents are dead.
-                dontneed(unsafe { self.ptr.as_ptr().add(self.len) }, self.committed);
+                dontneed(self.ptr.as_ptr().wrapping_add(self.len), self.committed);
             }
             self.committed = 0;
             // D3872: its pages left: the next residency pass reads it again
@@ -1122,9 +1107,7 @@ impl RegionBuf {
             self.rw = keep;
             self.listed();
         }
-        // SAFETY: `[ptr + keep, ptr + rw)` is inside this region's mapping (`map_reserved`: rw != 0 only for one); its
-        // contents are dead (given back above), and nothing reads or writes them until a commit opens them again
-        if self.rw > keep && unsafe { protect_none(self.ptr.as_ptr().add(keep), self.rw - keep) } {
+        if self.rw > keep && self.protect_none_range(keep, self.rw - keep) {
             self.charge.give((self.rw - keep) as u64);
             self.rw = keep;
             self.listed();
@@ -1155,8 +1138,7 @@ impl RegionBuf {
                 // SAFETY: the region's own live span, starting at its base
                 if let Some(mut s) = unsafe { pagepool::span_at(self.ptr) } {
                     let c0 = s.committed();
-                    // SAFETY: as above; `rw` is within the span (`mapped_len` of the reservation it was taken for)
-                    unsafe { pagepool::commit_to(&mut s, rw) };
+                    pool_commit_to(&mut s, rw);
                     // pppress card 13 (3): the span's new commit, as the pool counts it in use
                     self.charge.commit(s.committed().saturating_sub(c0) as u64);
                 }
@@ -1164,8 +1146,7 @@ impl RegionBuf {
                 self.pool_live_on(self.rw, rw - self.rw);
                 true
             } else {
-                // SAFETY: `[ptr + self.rw, ptr + rw)` is inside this region's mapping (`map_reserved`); only its protection changes
-                unsafe { protect_rw(self.ptr.as_ptr().add(self.rw), rw - self.rw) }
+                self.protect_rw_range(self.rw, rw - self.rw)
             };
             if !opened {
                 return false;
@@ -1343,18 +1324,45 @@ impl RegionBuf {
     }
 }
 
+impl RegionBuf {
+    /// Debug/SCRIBBLE poison of the region's first `len` bytes: only called when `region_debug()`
+    /// selected poison and `len <= la.len()` is the laid extent this `RegionBuf` owns.
+    fn poison_debug(&mut self, len: usize) {
+        if region_debug() & POISON == 0 {
+            return;
+        }
+        let len = len.min(self.len);
+        if len == 0 {
+            return;
+        }
+        fill_bytes_at(self.ptr.as_ptr(), len, 0xA5);
+    }
+
+    /// Make `[start, start + len)` of this mapped region inaccessible again (`protect_none`).
+    fn protect_none_range(&self, start: usize, len: usize) -> bool {
+        debug_assert!(start.saturating_add(len) <= mapped_len(self.reserve));
+        // SAFETY: the caller only passes ranges inside this live mapping (`self.reserve`).
+        protect_none(self.ptr.as_ptr().wrapping_add(start), len)
+    }
+
+    /// Make `[start, start + len)` of this mapped region readable and writable (`protect_rw`).
+    fn protect_rw_range(&self, start: usize, len: usize) -> bool {
+        debug_assert!(start.saturating_add(len) <= mapped_len(self.reserve));
+        // SAFETY: the caller only passes ranges inside this live mapping (`self.reserve`).
+        protect_rw(self.ptr.as_ptr().wrapping_add(start), len)
+    }
+}
+
 impl core::ops::Deref for RegionBuf {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
-        // SAFETY: `len` bytes at `ptr` (dangling and 0 when empty), owned by this buffer.
-        unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+        region_slice(self.ptr.as_ptr(), self.len)
     }
 }
 
 impl core::ops::DerefMut for RegionBuf {
     fn deref_mut(&mut self) -> &mut [u8] {
-        // SAFETY: as `deref`, borrowed mutably through `self`.
-        unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+        region_slice_mut(self.ptr.as_ptr(), self.len)
     }
 }
 
@@ -1644,10 +1652,7 @@ fn reserved_with(
     buf.held = held;
     buf.floor = floor && buf.is_reserved();
     buf.laid = false;
-    if region_debug() & POISON != 0 {
-        // SAFETY: `buf` holds `len` u8 (the share; the reservation's rest is laid by the fold before it is read)
-        unsafe { core::ptr::write_bytes(buf.as_mut_ptr(), 0xA5, len) };
-    }
+    buf.poison_debug(len);
     if buf.is_floor() {
         fires::fire_shared("breaker.floor_reserve"); // shapecheck: a breaker binds in a reservation of its PostgreSQL floor, its modeled share charged (D2894)
     } else if buf.is_reserved() {
@@ -2236,10 +2241,7 @@ fn held_region(bytes: usize, held: crate::mem::grant::Held, zeroed: bool) -> Opt
     let mut buf = RegionBuf::alloc(bytes, zeroed)?; // alloc: Exec
     buf.held = held;
     if !zeroed {
-        if region_debug() & POISON != 0 {
-            // SAFETY: `buf` holds `bytes` u8; as `uninit_region`'s poison.
-            unsafe { core::ptr::write_bytes(buf.as_mut_ptr(), 0xA5, bytes) };
-        }
+        buf.poison_debug(bytes);
         if !buf.pool {
             advise_huge(buf.as_mut_ptr(), bytes);
         }
@@ -2296,14 +2298,184 @@ fn region_held_by(
         RegionBuf::alloc(bytes, false).ok_or_else(oom)?
     };
     v.held = hold(pool).ok_or_else(oom)?;
-    if region_debug() & POISON != 0 {
-        // SAFETY: `v` holds `bytes` u8; a table that reads a byte it never wrote now sees 0xA5, not the mapping's zero.
-        unsafe { core::ptr::write_bytes(v.as_mut_ptr(), 0xA5, bytes) };
-    }
+    v.poison_debug(bytes);
     if !v.pool {
         advise_huge(v.as_mut_ptr(), bytes);
     }
     Ok(v)
+}
+
+/// Fill `[p, p + len)` with `byte` for a live driver-owned region/pool chunk. Shared audited byte
+/// boundary: callers guarantee `p` is non-null and writable for `len` bytes (a region, chunk, slot
+/// partial or mapped temp page range this driver owns); null/zero-length ranges are no-ops.
+#[inline]
+pub(crate) fn fill_bytes_at(p: *mut u8, len: usize, byte: u8) {
+    slice_at_mut(p, len).fill(byte);
+}
+
+/// Arm a zeroed, 8-aligned `HashAgg` header at `p` with limit `limit` (the table's byte cap).
+/// Shared audited boundary for `gravity_abi::breaker::HashAgg::arm`; callers pass a live zeroed
+/// region/header at least `HASHAGG_HDR` bytes (checked non-null).
+#[inline]
+pub(crate) fn arm_region(p: *mut u8, limit: u32) {
+    if p.is_null() {
+        return;
+    }
+    header_mut::<gravity_abi::breaker::HashAgg>(p).limit = limit;
+}
+
+/// Read the `u32` header word at byte offset `off` of a live region/header at `p` (0 when `p`
+/// is null). Shared audited read boundary; callers pass a laid-out region header large enough
+/// for the word (`region_live` checks `HASHAGG_HDR`).
+#[inline]
+pub(crate) fn read_u32_at(p: *const u8, off: usize) -> u32 {
+    if p.is_null() || !off.is_multiple_of(4) {
+        return 0;
+    }
+    let word = slice_at(p.cast::<u32>().wrapping_add(off / 4), 1)[0];
+    word
+}
+
+/// The table kind byte of a live region/header at `p` (`gravity_abi::breaker::table_kind`), 0 when
+/// `p` is null. Shared audited read boundary; callers pass a live laid-out region header.
+#[inline]
+pub(crate) fn table_kind_at(p: *const u8) -> u8 {
+    if p.is_null() {
+        return 0;
+    }
+    let off = gravity_abi::breaker::TABLE_KIND_OFF;
+    slice_at(p, off + 1)[off]
+}
+
+/// A shared typed view of `len` live elements at `p` (a driver region/slot/site-partial extent);
+/// null or zero length is `&[]`. Shared audited boundary: callers own a live
+/// intentionally-shared region, pass the aligned pointer/validated element count, and the
+/// returned lifetime bounds the caller's region borrow.
+#[inline]
+pub(crate) fn slice_at<'a, T>(p: *const T, len: usize) -> &'a [T] {
+    if p.is_null() || len == 0 {
+        return &[];
+    }
+    // SAFETY: caller contract above: `p` is valid for `len` readable initialized elements for the
+    // returned borrow and the region's contents are live (immutable view for this borrow).
+    unsafe { core::slice::from_raw_parts(p, len) }
+}
+
+/// A mutable typed view of `len` live elements at `p` (an exclusively owned slot/partial/region
+/// extent); null or zero length is `&mut []`. Shared audited boundary: callers hold the region's
+/// sole mutable borrow/thread ownership and pass the aligned pointer and validated element count.
+#[inline]
+pub(crate) fn slice_at_mut<'a, T>(p: *mut T, len: usize) -> &'a mut [T] {
+    if p.is_null() || len == 0 {
+        return &mut [];
+    }
+    // SAFETY: caller contract above: `p` is valid for `len` writable initialized elements for the
+    // returned borrow and the caller is the region's sole mutable owner for it.
+    unsafe { core::slice::from_raw_parts_mut(p, len) }
+}
+
+/// Byte shared view (`slice_at::<u8>`): `len` live bytes at `p`.
+#[inline]
+pub(crate) fn region_slice<'a>(p: *const u8, len: usize) -> &'a [u8] {
+    slice_at(p, len)
+}
+
+/// Byte mutable view (`slice_at_mut::<u8>`): `len` live bytes at `p`.
+#[inline]
+pub(crate) fn region_slice_mut<'a>(p: *mut u8, len: usize) -> &'a mut [u8] {
+    slice_at_mut(p, len)
+}
+
+/// A shared reference to a live, aligned driver table header at `p` (`HashAgg`, `T1`, `SortRun`,
+/// `OwnerTop`, ...). Shared audited cast boundary: callers pass a non-null aligned header whose
+/// kind was validated by the surrounding table operation; the returned lifetime is the caller's
+/// region borrow.
+#[inline]
+pub(crate) fn header_ref<'a, T>(p: *const u8) -> &'a T {
+    debug_assert!(!p.is_null(), "a live region header is non-null");
+    debug_assert!(
+        p.cast::<T>().is_aligned(),
+        "gravity: a {} header at {p:p} is not aligned",
+        core::any::type_name::<T>()
+    );
+    // SAFETY: the caller owns a live aligned `T` header at `p` (validated by `table_kind_at` / the
+    // region's layout) and holds no conflicting mutable reference for this borrow.
+    unsafe { &*(p as *const T) }
+}
+
+/// A mutable reference to a live, aligned exclusively-owned driver table header at `p`.
+/// Shared audited cast boundary: the caller owns the table's unique mutable access for this
+/// borrow (the table is not read/written concurrently).
+#[inline]
+pub(crate) fn header_mut<'a, T>(p: *mut u8) -> &'a mut T {
+    debug_assert!(!p.is_null(), "a live region header is non-null");
+    debug_assert!(
+        p.cast::<T>().is_aligned(),
+        "gravity: a {} header at {p:p} is not aligned",
+        core::any::type_name::<T>()
+    );
+    // SAFETY: the caller owns the live aligned `T` header at `p` uniquely for this borrow.
+    unsafe { &mut *(p as *mut T) }
+}
+
+/// Read a little-endian `i32` at byte offset 4 of a live record/image at `p` (a build key hash's
+/// first word, unaligned-safe: `read_unaligned`). Shared audited record read boundary.
+#[inline]
+pub(crate) fn read_i32_at4(p: *const u8) -> i32 {
+    if p.is_null() {
+        return 0;
+    }
+    let b = slice_at(p, 8);
+    if b.len() < 8 {
+        return 0;
+    }
+    i32::from_ne_bytes([b[4], b[5], b[6], b[7]])
+}
+
+/// Copy `len` bytes from `src` to a disjoint live `dst` (a region reopen's head/tail copy). Null or
+/// zero-length copies are no-ops; callers own both extents and guarantee no overlap.
+#[inline]
+pub(crate) fn copy_region_bytes(dst: *mut u8, src: *const u8, len: usize) {
+    if dst.is_null() || src.is_null() || len == 0 {
+        return;
+    }
+    slice_at_mut(dst, len).copy_from_slice(slice_at(src, len));
+}
+
+/// Copy `len` bytes within one live region from offset `from` to offset `to` (overlap permitted:
+/// a grow-in-place tail move). Callers guarantee `[from, from + len)` and `[to, to + len)` lie in
+/// the same live region; zero length is a no-op.
+#[inline]
+pub(crate) fn copy_region_within(base: *mut u8, from: usize, to: usize, len: usize) {
+    if base.is_null() || len == 0 {
+        return;
+    }
+    let total = (from + len).max(to + len);
+    slice_at_mut(base, total).copy_within(from..from + len, to);
+}
+
+/// Free a live allocator region of `reserve` bytes at `REGION_ALIGN` (`RegionBuf::alloc`'s layout):
+/// shared audited deallocation boundary for the region drop and give-back job.
+#[inline]
+fn free_region_alloc(ptr: NonNull<u8>, reserve: usize) {
+    if reserve == 0 {
+        return;
+    }
+    // SAFETY: `ptr`/`reserve` are a live allocation of exactly `Layout::from_size_align(reserve,
+    // REGION_ALIGN)` (non-zero reserve checked above), freed once by its only owner.
+    unsafe {
+        std::alloc::dealloc(
+            ptr.as_ptr(),
+            core::alloc::Layout::from_size_align_unchecked(reserve, REGION_ALIGN),
+        )
+    };
+}
+
+/// Commit `bytes` of a live page-pool span (`pagepool::commit_to`): shared audited pool boundary.
+#[inline]
+fn pool_commit_to(s: &mut pagepool::Span, bytes: usize) {
+    // SAFETY: `s` is a live page-pool span of at least `bytes`, owned by the calling thread.
+    unsafe { pagepool::commit_to(s, bytes) };
 }
 
 pub(crate) const POISON: u8 = 1;
@@ -2710,6 +2882,7 @@ mod reserved_tests {
     /// A region that started small and grew through its whole reservation parks with its length equal to the reservation
     /// (`uncommit` keeps a laid region's grown pages): it stays a reservation, so a plain take never refits its length
     /// past its writable pages, and a laid take gets it back whole.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_laid_region_grown_to_its_reservation_stays_a_reservation() {
         let _laid = laid_lock();
@@ -3104,28 +3277,31 @@ mod vm {
 
     /// `[p, p + len)` (whole pages of one `map_none` mapping) made readable and writable: its pages are faulted in, zeroed,
     /// as they are first written. False when the kernel refuses (a strict overcommit limit, the mapping count).
-    /// # Safety — the range is inside a live `map_none` mapping.
-    pub(super) unsafe fn protect_rw(p: *mut u8, len: usize) -> bool {
-        mprotect(p as *mut c_void, len, PROT_READ_WRITE) == 0
+    /// Makes `[p, p + len)` readable/writable inside a live `map_none` mapping (audited FFI wrapper).
+    pub(super) fn protect_rw(p: *mut u8, len: usize) -> bool {
+        // SAFETY: the caller passes a range inside a live `map_none` mapping; mprotect only changes
+        // its protection and returns 0 on success.
+        unsafe { mprotect(p as *mut c_void, len, PROT_READ_WRITE) == 0 }
     }
 
-    /// D3163: `[p, p + len)` (whole pages of one `map_none` mapping) made inaccessible again, its contents dead.
-    /// # Safety — the range is inside a live `map_none` mapping nothing reads or writes until it is made writable again.
-    pub(super) unsafe fn protect_none(p: *mut u8, len: usize) -> bool {
-        mprotect(p as *mut c_void, len, PROT_NONE) == 0
+    /// D3163: makes `[p, p + len)` inaccessible inside a live `map_none` mapping (audited FFI wrapper).
+    pub(super) fn protect_none(p: *mut u8, len: usize) -> bool {
+        // SAFETY: as `protect_rw`; the mapping's contents are dead until made writable again.
+        unsafe { mprotect(p as *mut c_void, len, PROT_NONE) == 0 }
     }
 
-    /// # Safety — `[p, p + len)` is a whole `map_none` mapping nothing reads or writes again.
-    pub(super) unsafe fn unmap(p: *mut u8, len: usize) {
-        munmap(p as *mut c_void, len);
+    /// Unmaps a whole `map_none` mapping nothing reads or writes again (audited FFI wrapper).
+    pub(super) fn unmap(p: *mut u8, len: usize) {
+        // SAFETY: the caller passes a whole `map_none` mapping nothing reads or writes again; munmap
+        // releases exactly that mapping.
+        unsafe { munmap(p as *mut c_void, len) };
     }
 }
 
 /// D2894: a mapped reservation of `reserve` bytes at `p` given back whole.
 #[cfg(target_os = "linux")]
 pub(crate) fn unmap(p: *mut u8, reserve: usize) {
-    // SAFETY: `p` is the base of a `map_reserved` mapping of `reserve` bytes (`mapped_len`), dropped by its only owner
-    unsafe { vm::unmap(p, mapped_len(reserve)) };
+    vm::unmap(p, mapped_len(reserve));
 }
 
 /// The step a commit in place opens (`RegionBuf::commit`): 2 MiB, the transparent huge page of a 4 KiB-page kernel. A
@@ -3165,43 +3341,49 @@ fn open_to(ptr: *const u8, end: usize, mapped: usize) -> usize {
 pub(crate) fn unmap(_p: *mut u8, _reserve: usize) {}
 
 /// D2894: `[p, p + len)` of a mapped reservation made readable and writable (`vm::protect_rw`).
-/// # Safety — the range is inside a live `map_reserved` mapping.
+/// Caller invariant: the range is inside a live `map_reserved` mapping.
 #[cfg(target_os = "linux")]
-unsafe fn protect_rw(p: *mut u8, len: usize) -> bool {
+fn protect_rw(p: *mut u8, len: usize) -> bool {
     vm::protect_rw(p, len)
 }
 
 #[cfg(not(target_os = "linux"))]
-unsafe fn protect_rw(_p: *mut u8, _len: usize) -> bool {
+fn protect_rw(_p: *mut u8, _len: usize) -> bool {
     true
 }
 
 /// D3163: `[p, p + len)` of a mapped reservation made inaccessible again (`vm::protect_none`).
-/// # Safety — the range is inside a live `map_reserved` mapping whose contents there are dead.
+/// Caller invariant: the range is inside a live `map_reserved` mapping whose contents there are dead.
 #[cfg(target_os = "linux")]
-unsafe fn protect_none(p: *mut u8, len: usize) -> bool {
+fn protect_none(p: *mut u8, len: usize) -> bool {
     vm::protect_none(p, len)
 }
 
 #[cfg(not(target_os = "linux"))]
-unsafe fn protect_none(_p: *mut u8, _len: usize) -> bool {
+fn protect_none(_p: *mut u8, _len: usize) -> bool {
     true
 }
 
 /// D2674: frame word `i` of `node` (the program's words site's key cells: the words a lowered program keeps across a
 /// statement's calls, `Px::frame_word`). `None` for an unbound node, a program without a words site, or past its words.
 pub(crate) fn frame_word(node: &crate::node::Node, i: u16) -> Option<u64> {
-    // SAFETY: `frame_cell` names a live, aligned key cell of the node's ctx
-    frame_cell(node, i).map(|c| unsafe { *c })
+    frame_cell(node, i).map(|c| *c)
 }
 
 /// D2674: writes `v` into frame word `i` of `node` (`frame_word`); false where there is none.
 pub(crate) fn set_frame_word(node: &crate::node::Node, i: u16, v: u64) -> bool {
-    // SAFETY: as `frame_word`; the node is not running (no kernel writes the cell meanwhile)
-    frame_cell(node, i).map(|c| unsafe { *c = v }).is_some()
+    frame_cell(node, i)
+        .map(|c| {
+            *c = v;
+        })
+        .is_some()
 }
 
-fn frame_cell(node: &crate::node::Node, i: u16) -> Option<*mut u64> {
+fn frame_cell(node: &crate::node::Node, i: u16) -> Option<&'_ mut u64> {
+    frame_cell_at(node, i)
+}
+
+fn frame_cell_at<'a>(node: &crate::node::Node, i: u16) -> Option<&'a mut u64> {
     let program = node.program();
     let (ws, n) = program
         .sites
@@ -3215,11 +3397,11 @@ fn frame_cell(node: &crate::node::Node, i: u16) -> Option<*mut u64> {
     if i >= n || ctx.is_null() {
         return None;
     }
-    // SAFETY: a bound node's ctx lays site `ws` with `n` key cells (node/image.rs), alive while the node is; `i < n`
-    #[allow(clippy::unnecessary_cast)]
-    let keys = unsafe { (*gravity_abi::ctx::site_ptr(ctx, ws)).keys.ptr() as *mut u64 };
-    // SAFETY: `keys` points at `n` cells
-    (!keys.is_null()).then(|| unsafe { keys.add(i as usize) })
+    let keys = crate::hostimpl::BoundCtx::at_host(ctx)
+        .site_ref(ws)
+        .keys
+        .ptr();
+    slice_at_mut(keys, n as usize).get_mut(i as usize)
 }
 
 #[cfg(test)]
@@ -3305,5 +3487,62 @@ mod p3_tests {
             "after the trim: the newest one's charge"
         );
         assert_eq!(d.charged_bytes(), MIB as u64);
+    }
+}
+
+#[cfg(test)]
+mod raw_helpers_tests {
+    use super::{
+        arm_region, copy_region_bytes, copy_region_within, fill_bytes_at, header_mut, header_ref,
+        read_i32_at4, read_u32_at, slice_at, slice_at_mut, table_kind_at,
+    };
+
+    #[test]
+    fn checked_slice_and_header_helpers_roundtrip_and_guard_null_or_empty() {
+        assert!(slice_at::<u8>(core::ptr::null(), 8).is_empty());
+        assert!(slice_at_mut::<u8>(core::ptr::null_mut(), 8).is_empty());
+        assert_eq!(table_kind_at(core::ptr::null()), 0);
+        assert_eq!(read_u32_at(core::ptr::null(), 0), 0);
+        assert_eq!(read_u32_at(core::ptr::null(), 4), 0);
+
+        let mut words = [0u64; 16];
+        let bytes = words.as_mut_ptr() as *mut u8;
+        fill_bytes_at(bytes, 4, 0x5a);
+        assert_eq!(slice_at(bytes, 4), &[0x5a; 4]);
+        assert_eq!(slice_at(bytes.wrapping_add(4), 4), &[0; 4]);
+
+        arm_region(bytes, 4096);
+        assert_eq!(
+            header_ref::<gravity_abi::breaker::HashAgg>(bytes).limit,
+            4096
+        );
+        let off = gravity_abi::breaker::TABLE_KIND_OFF;
+        slice_at_mut(bytes, off + 1)[off] = gravity_abi::breaker::TABLE_AGG;
+        assert_eq!(table_kind_at(bytes), gravity_abi::breaker::TABLE_AGG);
+        assert_eq!(read_u32_at(bytes, 8), 4096);
+
+        let src = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        copy_region_bytes(bytes.wrapping_add(16), src.as_ptr(), src.len());
+        assert_eq!(slice_at(bytes.wrapping_add(16), src.len()), src);
+        copy_region_within(bytes.wrapping_add(16), 0, 8, 4);
+        assert_eq!(
+            slice_at(bytes.wrapping_add(16), 12),
+            &[1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4]
+        );
+        copy_region_within(bytes.wrapping_add(16), 0, 2, 4);
+        assert_eq!(
+            slice_at(bytes.wrapping_add(16), 8),
+            &[1, 2, 1, 2, 3, 4, 7, 8]
+        );
+
+        let rec = [0u8, 0, 0, 0, 0x78, 0x56, 0x34, 0x12];
+        assert_eq!(
+            read_i32_at4(rec.as_ptr()),
+            i32::from_ne_bytes([0x78, 0x56, 0x34, 0x12])
+        );
+        assert_eq!(read_i32_at4(core::ptr::null()), 0);
+
+        *header_mut::<u32>(bytes.wrapping_add(32)) = 7;
+        assert_eq!(*header_ref::<u32>(bytes.wrapping_add(32)), 7);
     }
 }

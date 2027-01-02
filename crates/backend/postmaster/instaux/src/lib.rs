@@ -19,10 +19,12 @@ native! {
     mod config;
     mod fence;
     mod files;
+    mod ha;
     mod http;
     mod json;
     mod liveness;
     mod main_loop;
+    mod metrics;
     mod probes;
     mod promote;
     mod roles;

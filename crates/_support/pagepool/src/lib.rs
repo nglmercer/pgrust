@@ -6,6 +6,7 @@
     allow(dead_code, unused_imports, unused_variables)
 )]
 
+mod accounting;
 mod affinity;
 mod api;
 mod central;
@@ -40,6 +41,7 @@ use fallback as os;
 
 use crate::sync::{AtomicBool, AtomicU16, AtomicU8, AtomicUsize, Ordering::*};
 
+pub use accounting::*;
 pub use affinity::{helper_pins, set_helper_cpus, HELPER_MAX_CPUS};
 pub use api::*;
 pub use claimer::{claim_room, prefill, set_claim_room};
@@ -136,6 +138,49 @@ impl Tag {
     /// Blocks and small-tier runs built inside a cache scope (`cache_alloc`): the cache's, never a statement's.
     pub const CACHE: Tag = Tag(15);
     pub const COUNT: usize = 16;
+
+    /// Every tag, in index order (for the pool accounting views and `pgrust: memctx`).
+    pub const ALL: [Tag; Tag::COUNT] = [
+        Tag::OTHER,
+        Tag::MCX,
+        Tag::REGION,
+        Tag::PROGRAM,
+        Tag::OP,
+        Tag::CLAIM,
+        Tag::BUILD,
+        Tag::PART,
+        Tag::DICT,
+        Tag::COND,
+        Tag::L2,
+        Tag::SMALL,
+        Tag::FRAME,
+        Tag::BUFFER,
+        Tag::HEAP,
+        Tag::CACHE,
+    ];
+
+    /// The tag's lowercase name (stable label for diagnostics and SQL rows).
+    pub fn name(self) -> &'static str {
+        match self.0 {
+            0 => "other",
+            1 => "mcx",
+            2 => "region",
+            3 => "program",
+            4 => "op",
+            5 => "claim",
+            6 => "build",
+            7 => "part",
+            8 => "dict",
+            9 => "cond",
+            10 => "l2",
+            11 => "small",
+            12 => "frame",
+            13 => "buffer",
+            14 => "heap",
+            15 => "cache",
+            _ => "unknown",
+        }
+    }
 
     #[inline]
     pub(crate) fn idx(self) -> usize {
@@ -373,7 +418,7 @@ pub fn init(cfg: &Config) -> bool {
     let _ = api::fit_on();
     // pppress card 11: PGRUST_POOL_PRESENT_MINCORE is read once, here, before the first sweep
     present::init_reader();
-    // pppress card 10: PGRUST_POOL_IDLE_TAIL is read once, here, before the first session
+    // pppress card 10: PGRUST_POOL_IDLE_TAIL is read once, here, before the first session (default on for Linux Hearth)
     #[cfg(all(feature = "global", not(target_family = "wasm")))]
     let _ = small::tail_on();
     // ppround (card 12): PGRUST_POOL_FIT_TAIL is read once, here, before the first span
@@ -610,6 +655,7 @@ static THP_PARTIAL: AtomicU8 = AtomicU8::new(0);
 pub(crate) const THP_KEEP: u8 = 1;
 /// 2: split first. A MADV_COLD over one page of each partly given-back superpage splits its folio
 /// (`os::split_partial`), then the give-back as before frees and uncharges the pages.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) const THP_SPLIT: u8 = 2;
 /// 3 (pppress card 8): split only cold superpages. The purger's age passes (`pool_lazy_decay_ms`) give back the free and
 /// dead runs of a superpage in use, split first as 2 does, only once nothing was taken from, given back to or committed
@@ -797,7 +843,8 @@ unsafe fn give_back_whole(lo: usize, len: usize, huge: bool) -> core::ffi::c_int
     0
 }
 
-/// pppress card 10 (`PGRUST_POOL_IDLE_TAIL`, default off): at a session's idle release, each small run the calling thread
+/// pppress card 10 (`PGRUST_POOL_IDLE_TAIL`; default ON for Linux Hearth, explicit `0`/`false`/`off` turns it off, and
+/// non-Linux defaults off): at a session's idle release, each small run the calling thread
 /// owns with blocks out gives its whole pages past its last used block back to the OS, for 0.5 ms or so a call. The
 /// resident bytes given back (0 with the switch off, the pool off, or no small heap on this thread), and whether the
 /// call stopped at its budget with runs left: then call again with `resume` (a timer slice later), which goes on from

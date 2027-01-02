@@ -1,6 +1,5 @@
 use types_core::{
-    ForkNumber, BLCKSZ, INVALID_PROC_NUMBER, MAX_FORKNUM, RELPERSISTENCE_PERMANENT,
-    RELPERSISTENCE_UNLOGGED,
+    ForkNumber, BLCKSZ, INVALID_PROC_NUMBER, RELPERSISTENCE_PERMANENT, RELPERSISTENCE_UNLOGGED,
 };
 use types_error::PgResult;
 use types_storage::buf::BufferAccessStrategyType;
@@ -74,7 +73,7 @@ fn RelationCopyStorageUsingBuffer(
 
         init_small::globals::StartCriticalSection();
 
-        // SAFETY: both pages are pinned buffer-pool slots, BLCKSZ each; dst is
+        // Both pages are pinned buffer-pool slots, BLCKSZ each; dst is
         // exclusively locked (RBM_ZERO_AND_LOCK) so nothing else writes it.
         // src is only SHARE-locked, which does NOT make it stable: hint-bit
         // setters mutate t_infomask under a share lock, and MarkBufferDirtyHint
@@ -85,13 +84,11 @@ fn RelationCopyStorageUsingBuffer(
         // definition. Raw pointers, not slices: an &[u8] here would additionally
         // promise the optimizer that the source cannot change, which is false
         // (see types_storage::writechunk for the same argument on the write path).
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                BufferGetPagePtr(src_buf).as_ptr(),
-                BufferGetPagePtr(dst_buf).as_ptr(),
-                BLCKSZ,
-            );
-        }
+        crate::ops::copy_page_bytes(
+            BufferGetPagePtr(dst_buf).as_ptr(),
+            BufferGetPagePtr(src_buf).as_ptr(),
+            BLCKSZ,
+        );
         MarkBufferDirty(dst_buf)?;
 
         if use_wal {
@@ -143,8 +140,11 @@ pub fn CreateAndCopyRelationData(
         permanent,
     )?;
 
-    for fork_i in (ForkNumber::MAIN_FORKNUM as i32 + 1)..=(MAX_FORKNUM as i32) {
-        let fork_num = ForkNumber::from_i32(fork_i).expect("fork range");
+    for fork_num in [
+        ForkNumber::FSM_FORKNUM,
+        ForkNumber::VISIBILITYMAP_FORKNUM,
+        ForkNumber::INIT_FORKNUM,
+    ] {
         if smgr_seams::smgr_exists::call(src_key, fork_num)? {
             smgr_seams::smgr_create::call(dst_key, fork_num, false)?;
 

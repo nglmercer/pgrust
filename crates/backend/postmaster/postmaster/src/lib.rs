@@ -39,6 +39,59 @@ mod tests;
 
 pub use main_entry::PostmasterMain;
 
+/// The top-level process boundary's decision for an escaped panic payload
+/// (W96): the server binary's `main` catches the unwind, then calls
+/// [`finish_process_panic`]. Keeping the classification in this crate makes
+/// the postmaster/supervisor main-thread behavior unit-testable without
+/// spawning a server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessPanicAction {
+    /// `ipc::proc_exit` — clean/FATAL thread exit carrying the C exit code.
+    Exit(i32),
+    /// Structured PgError escaped without a report handler: emit and exit 1.
+    ReportError,
+    /// PANIC (`PanicExitThread`), crash-injected signal death, other exit
+    /// payloads, or plain Rust panic: C's `abort()` (process SIGABRT, no Rust
+    /// panic-in-panic diagnostic). The supervisor sees a signal death and
+    /// runs its crash/startup-failure path.
+    Abort,
+}
+
+pub fn classify_process_panic(payload: &(dyn std::any::Any + Send)) -> ProcessPanicAction {
+    if let Some(p) = payload.downcast_ref::<ipc::ProcExitThread>() {
+        return ProcessPanicAction::Exit(p.code);
+    }
+    if payload.is::<types_error::PgError>() || payload.is::<Box<types_error::PgError>>() {
+        return ProcessPanicAction::ReportError;
+    }
+    // PanicExitThread, KilledBySignal, registered exit payloads, and every
+    // plain panic are C abort(): the default hook already printed a plain
+    // panic's diagnostic.
+    ProcessPanicAction::Abort
+}
+
+/// Terminate the process for an escaped top-level panic payload. Never
+/// returns. The postmaster main thread and the crash supervisor share this
+/// boundary: PANIC becomes a controlled SIGABRT death (the supervisor or
+/// OS wait status sees the crash) instead of Rust's uncaught-panic exit 101.
+pub fn finish_process_panic(payload: Box<dyn std::any::Any + Send>) -> ! {
+    match classify_process_panic(payload.as_ref()) {
+        ProcessPanicAction::Exit(code) => std::process::exit(code),
+        ProcessPanicAction::ReportError => {
+            if let Some(e) = payload.downcast_ref::<types_error::PgError>() {
+                elog::emit_unhandled_error_report(e);
+            } else if let Some(e) = payload.downcast_ref::<Box<types_error::PgError>>() {
+                elog::emit_unhandled_error_report(e);
+            }
+            std::process::exit(1)
+        }
+        ProcessPanicAction::Abort => {
+            drop(payload);
+            elog::abort_process_after_flush()
+        }
+    }
+}
+
 pub(crate) const SRC: &str = "src/backend/postmaster/postmaster.c";
 
 pub(crate) fn loc(line: i32, func: &'static str) -> ErrorLocation {
@@ -501,7 +554,9 @@ pub fn process_pm_pmsignal() -> PgResult<()> {
             with_pm(|pm| pm.pgarch = arch);
         }
         if !guc_tables::vars::EnableHotStandby.read() {
-            miscinit::AddToDataDirLockFile(LOCK_FILE_LINE_PM_STATUS, PM_STATUS_STANDBY)?;
+            // W102: a readiness status transition is fail-fast; only
+            // shutdown status updates keep C's LOG+continue form.
+            miscinit::AddToDataDirLockFileStrict(LOCK_FILE_LINE_PM_STATUS, PM_STATUS_STANDBY)?;
         }
 
         statemachine::UpdatePMState(PMState::PM_RECOVERY);
@@ -517,13 +572,16 @@ pub fn process_pm_pmsignal() -> PgResult<()> {
         && with_pm(|pm| pm.pm_state == PMState::PM_RECOVERY && pm.shutdown == NoShutdown)
     {
         launch_backend::rtpool::gravity_standby_ready();
+        // W102: persist the readiness line before announcing ready; FATAL on
+        // an unwritable/EIO postmaster.pid so the supervisor exits instead of
+        // leaving a live-but-unqueryable server.
+        miscinit::AddToDataDirLockFileStrict(LOCK_FILE_LINE_PM_STATUS, PM_STATUS_READY)?;
         report(
             LOG,
             "database system is ready to accept read-only connections".into(),
             3745,
             "process_pm_pmsignal",
         );
-        miscinit::AddToDataDirLockFile(LOCK_FILE_LINE_PM_STATUS, PM_STATUS_READY)?;
         statemachine::UpdatePMState(PMState::PM_HOT_STANDBY);
         with_pm(|pm| {
             pm.conns_allowed = true;
@@ -815,13 +873,16 @@ pub fn process_pm_child_exit() -> PgResult<()> {
 
             with_pm(|pm| pm.start_worker_needed = true);
 
+            // W102: persist the readiness line before announcing ready; FATAL
+            // on an unwritable/EIO postmaster.pid (before notify_ready) so the
+            // supervisor exits cleanly instead of staying live-but-unqueryable.
+            miscinit::AddToDataDirLockFileStrict(LOCK_FILE_LINE_PM_STATUS, PM_STATUS_READY)?;
             report(
                 LOG,
                 "database system is ready to accept connections".into(),
                 2345,
                 "process_pm_child_exit",
             );
-            miscinit::AddToDataDirLockFile(LOCK_FILE_LINE_PM_STATUS, PM_STATUS_READY)?;
             supervisor::notify_ready();
             continue;
         }

@@ -6,16 +6,37 @@
 use std::io::{BufRead, BufReader, Read, Write};
 
 enum Source {
-    Stdin(BufReader<std::io::Stdin>),
-    File(BufReader<std::fs::File>),
+    /// Process stdin. `as_file` is true for `-f -`, where C's process_file
+    /// sets pset.inputfile = "<stdin>" (so \prompt uses the file-script path).
+    Stdin {
+        reader: BufReader<std::io::Stdin>,
+        as_file: bool,
+    },
+    File {
+        reader: BufReader<std::fs::File>,
+        path: String,
+    },
+}
+
+fn src_read_line(reader: &mut BufReader<std::io::Stdin>) -> Option<String> {
+    let mut s = String::new();
+    match reader.read_line(&mut s) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => {
+            while s.ends_with('\n') || s.ends_with('\r') {
+                s.pop();
+            }
+            Some(s)
+        }
+    }
 }
 
 impl Source {
     fn read_line(&mut self) -> Option<String> {
         let mut s = String::new();
         let n = match self {
-            Source::Stdin(r) => r.read_line(&mut s),
-            Source::File(r) => r.read_line(&mut s),
+            Source::Stdin { reader, .. } => return src_read_line(reader),
+            Source::File { reader, .. } => reader.read_line(&mut s),
         };
         match n {
             Ok(0) | Err(_) => None,
@@ -44,7 +65,10 @@ impl InputStack {
 
     pub fn stdin() -> Self {
         InputStack {
-            sources: vec![Source::Stdin(BufReader::new(std::io::stdin()))],
+            sources: vec![Source::Stdin {
+                reader: BufReader::new(std::io::stdin()),
+                as_file: false,
+            }],
             history: Vec::new(),
         }
     }
@@ -54,11 +78,17 @@ impl InputStack {
         // Stack pops from the end: push in reverse order.
         for p in paths.iter().rev() {
             if p == "-" {
-                sources.push(Source::Stdin(BufReader::new(std::io::stdin())));
+                sources.push(Source::Stdin {
+                    reader: BufReader::new(std::io::stdin()),
+                    as_file: true,
+                });
             } else {
                 let p = pg_path::canonicalize_path(p);
                 let f = std::fs::File::open(&p).map_err(|e| format!("{p}: {}", io_errmsg(&e)))?;
-                sources.push(Source::File(BufReader::new(f)));
+                sources.push(Source::File {
+                    reader: BufReader::new(f),
+                    path: p,
+                });
             }
         }
         Ok(InputStack {
@@ -69,10 +99,47 @@ impl InputStack {
 
     /// Push an include file (\i) on top of the stack.
     pub fn push_file(&mut self, path: &str) -> Result<(), String> {
-        let path = pg_path::canonicalize_path(path);
+        self.push_include(path, false)
+    }
+
+    /// Push an include file, optionally resolved relative to the currently
+    /// executing script (\ir / \include_relative). Mirrors command.c's
+    /// process_file(use_relative_path).
+    pub fn push_include(&mut self, path: &str, relative: bool) -> Result<(), String> {
+        let mut path = pg_path::canonicalize_path(path);
+        if relative && !path.starts_with('/') {
+            if let Some(cur) = self.current_inputfile() {
+                if cur != "<stdin>" {
+                    let parent = std::path::Path::new(&cur)
+                        .parent()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .filter(|p| !p.is_empty())
+                        .unwrap_or_else(|| ".".to_string());
+                    path = pg_path::canonicalize_path(&format!("{parent}/{path}"));
+                }
+            }
+        }
         let f = std::fs::File::open(&path).map_err(|e| format!("{path}: {}", io_errmsg(&e)))?;
-        self.sources.push(Source::File(BufReader::new(f)));
+        self.sources.push(Source::File {
+            reader: BufReader::new(f),
+            path,
+        });
         Ok(())
+    }
+
+    /// C's pset.inputfile for the current source (\i / -f): the canonical
+    /// script path, "<stdin>" for `-f -`, or None for plain stdin.
+    pub fn current_inputfile(&self) -> Option<String> {
+        match self.sources.last() {
+            Some(Source::File { path, .. }) => Some(path.clone()),
+            Some(Source::Stdin { as_file, .. }) if *as_file => Some("<stdin>".to_string()),
+            _ => None,
+        }
+    }
+
+    /// Interactive line-editor history entries (oldest first).
+    pub fn history(&self) -> &[String] {
+        &self.history
     }
 
     /// Pop the exhausted top source. Returns true if sources remain.
@@ -89,7 +156,49 @@ impl InputStack {
 
     /// True when the current (top) source is the process's stdin.
     pub fn current_is_stdin(&self) -> bool {
-        matches!(self.sources.last(), Some(Source::Stdin(_)))
+        matches!(self.sources.last(), Some(Source::Stdin { .. }))
+    }
+
+    /// True when C's pset.inputfile would be non-NULL for the current source:
+    /// any `-f`/`\i` file, including `-f -` (whose inputfile is "<stdin>").
+    pub fn current_is_inputfile(&self) -> bool {
+        match self.sources.last() {
+            Some(Source::File { .. }) => true,
+            Some(Source::Stdin { as_file, .. }) => *as_file,
+            None => false,
+        }
+    }
+
+    /// gets_fromFile(stdin) for \prompt: read a line from the process's stdin
+    /// source. If this InputStack already owns a buffered stdin source (a
+    /// script piped on stdin or `-f -`), read through that buffer so lines
+    /// aren't lost or reordered; otherwise read process stdin directly.
+    pub fn read_prompt_stdin_line(&mut self) -> Option<String> {
+        for src in self.sources.iter_mut() {
+            if let Source::Stdin { reader, .. } = src {
+                return src_read_line(reader);
+            }
+        }
+        let mut s = String::new();
+        match std::io::stdin().read_line(&mut s) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => {
+                while s.ends_with('\n') || s.ends_with('\r') {
+                    s.pop();
+                }
+                Some(s)
+            }
+        }
+    }
+
+    /// Raw process-stdin bytes for `\copy ... from pstdin` (or a short read).
+    pub fn read_stdin_raw(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        for src in self.sources.iter_mut() {
+            if let Source::Stdin { reader, .. } = src {
+                return reader.read(buf);
+            }
+        }
+        std::io::stdin().read(buf)
     }
 
     /// Plain line read from the current (top) source; None at its EOF.
@@ -131,7 +240,7 @@ impl InputStack {
     }
 }
 
-fn io_errmsg(e: &std::io::Error) -> String {
+pub(crate) fn io_errmsg(e: &std::io::Error) -> String {
     // strerror-style text, matching what psql shows ("No such file or
     // directory").
     #[cfg(unix)]
@@ -154,13 +263,24 @@ enum EditResult {
 }
 
 #[cfg(unix)]
+fn read_stdin_fd(fd: i32, buf: &mut [u8]) -> isize {
+    // SAFETY: buf is a valid writable slice; fd is the stdin descriptor.
+    unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) }
+}
+
+#[cfg(unix)]
 #[allow(clippy::ptr_arg)]
 fn read_line_edited(prompt: &str, history: &mut Vec<String>) -> Option<EditResult> {
     use std::os::fd::AsRawFd;
     let stdin_fd = std::io::stdin().as_raw_fd();
     // Raw mode.
-    let mut orig: libc::termios = unsafe { std::mem::zeroed() };
-    if unsafe { libc::tcgetattr(stdin_fd, &mut orig) } != 0 {
+    // SAFETY: zeroed termios and tcgetattr on the valid stdin fd.
+    let (orig, term_rc) = unsafe {
+        let mut o: libc::termios = std::mem::zeroed();
+        let rc = libc::tcgetattr(stdin_fd, &mut o);
+        (o, rc)
+    };
+    if term_rc != 0 {
         // Not a tty after all: plain read.
         print!("{prompt}");
         let _ = std::io::stdout().flush();
@@ -204,7 +324,7 @@ fn read_line_edited(prompt: &str, history: &mut Vec<String>) -> Option<EditResul
     let mut byte = [0u8; 1];
     let mut pending: Vec<u8> = Vec::new();
     loop {
-        let n = unsafe { libc::read(stdin_fd, byte.as_mut_ptr().cast(), 1) };
+        let n = read_stdin_fd(stdin_fd, &mut byte);
         if n <= 0 {
             restore(&orig);
             let _ = writeln!(out);
@@ -264,14 +384,14 @@ fn read_line_edited(prompt: &str, history: &mut Vec<String>) -> Option<EditResul
             0x1b => {
                 // Escape sequence: read [ + final byte.
                 let mut b2 = [0u8; 1];
-                if unsafe { libc::read(stdin_fd, b2.as_mut_ptr().cast(), 1) } <= 0 {
+                if read_stdin_fd(stdin_fd, &mut b2) <= 0 {
                     continue;
                 }
                 if b2[0] != b'[' {
                     continue;
                 }
                 let mut b3 = [0u8; 1];
-                if unsafe { libc::read(stdin_fd, b3.as_mut_ptr().cast(), 1) } <= 0 {
+                if read_stdin_fd(stdin_fd, &mut b3) <= 0 {
                     continue;
                 }
                 match b3[0] {
@@ -314,7 +434,7 @@ fn read_line_edited(prompt: &str, history: &mut Vec<String>) -> Option<EditResul
                     b'3' => {
                         // Delete key: consume '~'.
                         let mut b4 = [0u8; 1];
-                        let _ = unsafe { libc::read(stdin_fd, b4.as_mut_ptr().cast(), 1) };
+                        let _ = read_stdin_fd(stdin_fd, &mut b4);
                         if pos < buf.len() {
                             buf.remove(pos);
                             redraw(&mut out, &buf, pos);

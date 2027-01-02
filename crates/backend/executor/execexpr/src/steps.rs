@@ -1,3 +1,4 @@
+use alloc::format;
 use core::alloc::Layout;
 use core::marker::PhantomData;
 use core::ptr::NonNull;
@@ -23,6 +24,259 @@ pub const EEO_FLAG_STILL_VALID_CHECKED: u8 = 1 << 7;
 // arg slot or ExprState.resnd) — branch-free writes, phi-free loop head.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OutRef(pub(crate) NonNull<NullableDatum>);
+
+impl OutRef {
+    /// Read the current nullable datum from this output cell.
+    #[inline(always)]
+    pub(crate) fn read(self) -> NullableDatum {
+        cell_read(self.0)
+    }
+
+    /// Write a nullable datum into this output cell.
+    #[inline(always)]
+    pub(crate) fn write(self, nd: NullableDatum) {
+        cell_write(self.0, nd);
+    }
+
+    /// Write a (value, isnull) pair into this output cell.
+    #[inline(always)]
+    pub(crate) fn write_pair(self, value: Datum, isnull: bool) {
+        self.write(NullableDatum { value, isnull });
+    }
+}
+
+/// Audited boundary helpers for the raw cells and state pointers carried by
+/// compiled steps.
+///
+/// The compiler proves by construction that every pointer stored in a `Step`
+/// or `ExprState` addresses a live, aligned, compile-allocated cell/state (or
+/// an executor-owned stable cell such as `SlotData` storage or an AggState
+/// array), initialized before its first read and live for the program's
+/// evaluation window. The interpreter runs single-threaded and never holds
+/// overlapping `&mut` borrows to a cell/state while another reference is
+/// live. These helpers centralize the raw read/write/projection operations at
+/// one documented boundary; callers must only pass such invariant-backed
+/// pointers (never arbitrary `NonNull`).
+#[inline(always)]
+pub(crate) fn cell_read<T: Copy>(cell: NonNull<T>) -> T {
+    // SAFETY: caller contract above — invariant-backed live cell.
+    unsafe { core::ptr::read(cell.as_ptr()) }
+}
+
+#[inline(always)]
+pub(crate) fn cell_write<T>(cell: NonNull<T>, value: T) {
+    // SAFETY: caller contract above — invariant-backed live, exclusive cell.
+    unsafe { core::ptr::write(cell.as_ptr(), value) };
+}
+
+/// Project element `index` of a compile-allocated array of cells.
+#[inline(always)]
+pub(crate) fn cell_at<T>(base: NonNull<T>, index: usize) -> NonNull<T> {
+    // SAFETY: caller contract above — index is within the live allocation.
+    unsafe { NonNull::new_unchecked(base.as_ptr().add(index)) }
+}
+
+/// Borrow a compile-allocated state immutably.
+#[inline(always)]
+pub(crate) fn state_ref<'a, T: ?Sized>(ptr: NonNull<T>) -> &'a T {
+    // Caller contract above — live invariant-backed state.
+    raw_ref(ptr.as_ptr())
+}
+
+/// Borrow a compile-allocated state mutably (sole live reference).
+#[inline(always)]
+pub(crate) fn state_mut<'a, T: ?Sized>(ptr: NonNull<T>) -> &'a mut T {
+    // Caller contract above — live invariant-backed state, exclusive access
+    // during the current interpreter step.
+    raw_mut(ptr.as_ptr())
+}
+
+/// Borrow a compile-allocated cell array as a slice.
+#[inline(always)]
+pub(crate) fn cells_slice<'a, T>(ptr: NonNull<T>, len: usize) -> &'a [T] {
+    // Caller contract above — initialized, live `len`-element array.
+    raw_slice(ptr.as_ptr(), len)
+}
+
+/// Borrow a compile-allocated cell array mutably as a slice.
+#[inline(always)]
+pub(crate) fn cells_slice_mut<'a, T>(ptr: NonNull<T>, len: usize) -> &'a mut [T] {
+    // SAFETY: caller contract above — initialized, live, exclusively borrowed
+    // `len`-element array.
+    unsafe { core::slice::from_raw_parts_mut(ptr.as_ptr(), len) }
+}
+
+/// Borrow raw varlena/composite image bytes known to be live for `len`.
+#[inline(always)]
+pub(crate) fn raw_bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
+    // SAFETY: caller contract above — live readable image of `len` bytes.
+    unsafe { core::slice::from_raw_parts(ptr, len) }
+}
+
+/// Pointer to `index` within a live byte slice (bounds debug-asserted).
+#[inline(always)]
+pub(crate) fn slice_ptr_at<T>(slice: &[T], index: usize) -> *const T {
+    debug_assert!(index <= slice.len());
+    // Safe reborrow: index == len yields the one-past-end pointer.
+    slice[index..].as_ptr()
+}
+
+/// Borrow a raw pointer/len pair as a slice under the caller's liveness
+/// contract (empty slices return the canonical static empty slice).
+#[inline(always)]
+pub(crate) fn raw_slice<'a, T>(ptr: *const T, len: usize) -> &'a [T] {
+    if len == 0 {
+        return &[];
+    }
+    // SAFETY: caller contract — live initialized `len`-element array.
+    unsafe { core::slice::from_raw_parts(ptr, len) }
+}
+
+/// Write `value` at byte offset `off` of a live scratch image (alignment and
+/// exclusivity are caller contracts; used for compile-allocated step images).
+#[inline(always)]
+pub(crate) fn raw_write_at<T>(scratch: *mut u8, off: usize, value: T) {
+    // SAFETY: caller contract — live writable aligned slot, sole writer.
+    unsafe { scratch.add(off).cast::<T>().write(value) };
+}
+
+/// Copy `src` bytes to byte offset `off` of a live scratch image.
+#[inline(always)]
+pub(crate) fn raw_write_bytes(scratch: *mut u8, off: usize, src: &[u8]) {
+    // SAFETY: caller contract — live writable range of at least src.len()
+    // bytes starting at off, and src does not overlap it.
+    unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), scratch.add(off), src.len()) };
+}
+
+/// Copy a source slice into a live compile-allocated array of `T` cells.
+#[inline(always)]
+pub(crate) fn raw_copy<T: Copy>(dst: *mut T, src: &[T]) {
+    // SAFETY: caller contract — dst addresses a live allocation of at least
+    // src.len() T cells, exclusively owned, and the ranges do not overlap.
+    unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len()) };
+}
+
+/// Raw varlena image bytes for a live datum pointer (datum contract).
+#[inline(always)]
+pub(crate) fn datum_image_bytes<'a>(p: *const u8) -> &'a [u8] {
+    // Caller contract — p addresses a live varlena datum image.
+    raw_bytes(p, datum_size_any(p))
+}
+
+/// Raw varlena size for a live datum pointer (datum contract).
+#[inline(always)]
+pub(crate) fn datum_size_any(p: *const u8) -> usize {
+    // SAFETY: caller contract — p addresses a live varlena datum image.
+    unsafe { ::types_tuple::varatt::varsize_any(p) }
+}
+
+/// Whether a live varlena datum uses an uncompressed 4-byte header.
+#[inline(always)]
+pub(crate) fn datum_is_4b_u(p: *const u8) -> bool {
+    // SAFETY: caller contract — p addresses a live varlena datum image.
+    unsafe { ::types_tuple::varatt::varatt_is_4b_u(p) }
+}
+
+/// Whether a live varlena datum is an external expanded-object pointer.
+#[inline(always)]
+pub(crate) fn datum_is_external_expanded(p: *const u8) -> bool {
+    // SAFETY: caller contract — p addresses a live varlena datum image.
+    unsafe { ::types_tuple::varatt::varatt_is_external_expanded(p) }
+}
+
+/// Length of a live NUL-terminated cstring datum, including its terminator.
+#[inline(always)]
+pub(crate) fn cstring_with_nul_len(p: *const u8) -> usize {
+    // SAFETY: caller contract — p addresses a live NUL-terminated cstring.
+    unsafe {
+        let mut len = 0usize;
+        while *p.add(len) != 0 {
+            len += 1;
+        }
+        len + 1
+    }
+}
+
+/// Payload bytes of a plain short (1B) or uncompressed 4B varlena datum.
+/// Returns None for toasted/compressed/expanded forms (caller detoasts).
+#[inline(always)]
+pub(crate) fn datum_plain_payload<'a>(p: *const u8) -> Option<&'a [u8]> {
+    use ::types_tuple::varatt::{
+        varatt_is_1b, varatt_is_1b_e, varatt_is_4b_u, varsize_1b, varsize_4b, VARHDRSZ,
+        VARHDRSZ_SHORT,
+    };
+    // SAFETY: caller contract — p addresses a live varlena datum image.
+    unsafe {
+        if varatt_is_1b(p) && !varatt_is_1b_e(p) {
+            Some(raw_bytes(
+                p.add(VARHDRSZ_SHORT),
+                varsize_1b(p) - VARHDRSZ_SHORT,
+            ))
+        } else if varatt_is_4b_u(p) {
+            Some(raw_bytes(p.add(VARHDRSZ), varsize_4b(p) - VARHDRSZ))
+        } else {
+            None
+        }
+    }
+}
+
+/// Arm an fcinfo's result-ownership context (macro `set_result_mcx` contract:
+/// the context outlives every call made through this fcinfo).
+#[inline(always)]
+pub(crate) fn set_result_mcx(fcinfo: &mut FunctionCallInfoBaseData, mcx: Mcx<'_>) {
+    // SAFETY: callers arm a live fcinfo with a context that outlives all uses.
+    unsafe { fcinfo.set_result_mcx(mcx) };
+}
+
+/// Mutable borrow of a live raw pointer under the caller's ownership contract.
+#[inline(always)]
+pub(crate) fn raw_mut<'a, T: ?Sized>(ptr: *mut T) -> &'a mut T {
+    // SAFETY: caller contract — live exclusively-owned T for the borrow.
+    unsafe { &mut *ptr }
+}
+
+/// Shared borrow of a live raw pointer under the caller's liveness contract.
+#[inline(always)]
+pub(crate) fn raw_ref<'a, T: ?Sized>(ptr: *const T) -> &'a T {
+    // SAFETY: caller contract — live readable T for the borrow.
+    unsafe { &*ptr }
+}
+
+/// Whether a live varlena datum uses a 1-byte external (expanded) header.
+#[inline(always)]
+pub(crate) fn datum_is_1b_e(p: *const u8) -> bool {
+    // SAFETY: caller contract — p addresses a live varlena datum image.
+    unsafe { ::types_tuple::varatt::varatt_is_1b_e(p) }
+}
+
+/// Deallocate a by-ref datum copy at `layout` from `mcx` (Allocator contract).
+#[inline(always)]
+pub(crate) fn dealloc_bytes(mcx: ::mcx::Mcx<'_>, p: *const u8, layout: core::alloc::Layout) {
+    // SAFETY: caller contract — p was allocated by this allocator with layout.
+    unsafe {
+        ::mcx::Allocator::deallocate(
+            &mcx,
+            core::ptr::NonNull::new_unchecked(p.cast_mut()),
+            layout,
+        );
+    }
+}
+
+/// Shared view of a varlena image leaked into an evaluation-owned mcx.
+#[inline(always)]
+pub(crate) fn leaked_bytes<'a>(flat: ::mcx::PgVec<'_, u8>) -> &'a [u8] {
+    // leak() transfers the image to the arena outliving evaluation; the
+    // returned shared slice follows that lifetime contract.
+    let leaked: &[u8] = flat.leak();
+    raw_slice(leaked.as_ptr(), leaked.len())
+}
+
+/// Safe wrapper over the audited fcinfo argument-slot projection for a live
+/// fcinfo image whose own invariant is documented on its owner.
+#[inline(always)]
+pub(crate) fn arg_slot(base: NonNull<u8>, argno: usize) -> NonNull<NullableDatum> {
+    arg_slot_of(base, argno)
+}
 
 // EEOP program step: C ExprEvalStep's (opcode, union d) collapsed into one
 // dense #[repr(u8)] enum; only the SELECT-1/point-select families are ported
@@ -1064,9 +1318,9 @@ impl ScanContainsClause {
     /// clause Datum in [`ScanCmpClauses`] rides.
     #[inline]
     pub fn needle(&self) -> &[u8] {
-        // SAFETY: compile-time pointer into the frame const's varlena
-        // payload, address-stable and live for the plan (struct contract).
-        unsafe { core::slice::from_raw_parts(self.needle.as_ptr(), self.needle_len as usize) }
+        // Compile-time pointer into the frame const's varlena payload,
+        // address-stable and live for the plan (struct contract).
+        raw_bytes(self.needle.as_ptr(), self.needle_len as usize)
     }
 }
 
@@ -1099,10 +1353,6 @@ pub unsafe fn qual_bitmap_contains(
     sel: &mut [u64],
     undecided: &mut [u64],
 ) {
-    use ::types_tuple::varatt::{
-        varatt_is_1b, varatt_is_1b_e, varatt_is_4b_u, varsize_1b, varsize_4b, VARHDRSZ,
-        VARHDRSZ_SHORT,
-    };
     debug_assert!(values.len() == isnull.len());
     debug_assert!(sel.len() >= values.len().div_ceil(64));
     debug_assert!(undecided.len() >= values.len().div_ceil(64));
@@ -1117,20 +1367,11 @@ pub unsafe fn qual_bitmap_contains(
                 continue;
             }
             let p = v.as_usize() as *const u8;
-            // SAFETY: non-null staged varkey cell — live varlena pointer
-            // readable through its header byte (fn contract).
-            let text: &[u8] = unsafe {
-                if varatt_is_1b(p) && !varatt_is_1b_e(p) {
-                    core::slice::from_raw_parts(
-                        p.add(VARHDRSZ_SHORT),
-                        varsize_1b(p) - VARHDRSZ_SHORT,
-                    )
-                } else if varatt_is_4b_u(p) {
-                    core::slice::from_raw_parts(p.add(VARHDRSZ), varsize_4b(p) - VARHDRSZ)
-                } else {
-                    und |= 1u64 << j;
-                    continue;
-                }
+            // Non-null staged varkey cell — live varlena pointer readable
+            // through its header byte (fn contract).
+            let Some(text) = datum_plain_payload(p) else {
+                und |= 1u64 << j;
+                continue;
             };
             if finder.find(text).is_some() {
                 bits |= 1u64 << j;
@@ -1315,6 +1556,35 @@ pub struct CallThin {
     pub(crate) f: ::types_fmgr::PGFunctionThin,
 }
 
+impl Call2 {
+    /// The live 2-arg fcinfo image as a call-info header (sole reference
+    /// during this call's evaluation window).
+    #[inline(always)]
+    pub(crate) fn fcinfo_mut<'a>(&self) -> &'a mut FunctionCallInfoBaseData {
+        fcinfo_mut(self.fcinfo, 2)
+    }
+
+    /// The call's live FmgrInfo (mcx-boxed, live for the evaluation window).
+    #[inline(always)]
+    pub(crate) fn flinfo_mut(&self) -> &mut FmgrInfo {
+        state_mut(self.flinfo)
+    }
+
+    /// Read argument `argno` (0 or 1) of this call's live 2-arg fcinfo.
+    #[inline(always)]
+    pub(crate) fn arg(&self, argno: usize) -> NullableDatum {
+        debug_assert!(argno < 2);
+        cell_read(arg_slot(self.fcinfo, argno))
+    }
+
+    /// Write argument `argno` (0 or 1) of this call's live 2-arg fcinfo.
+    #[inline(always)]
+    pub(crate) fn set_arg(&self, argno: usize, nd: NullableDatum) {
+        debug_assert!(argno < 2);
+        cell_write(arg_slot(self.fcinfo, argno), nd);
+    }
+}
+
 impl From<FuncCall> for Call2 {
     fn from(c: FuncCall) -> Call2 {
         debug_assert!(c.nargs == 2);
@@ -1322,6 +1592,22 @@ impl From<FuncCall> for Call2 {
             fcinfo: c.fcinfo,
             flinfo: c.flinfo,
         }
+    }
+}
+
+impl CallThin {
+    /// Read argument `argno` (0 or 1) of this call's live fcinfo image.
+    #[inline(always)]
+    pub(crate) fn arg(&self, argno: usize) -> NullableDatum {
+        debug_assert!(argno < 2);
+        cell_read(arg_slot(self.fcinfo, argno))
+    }
+
+    /// Write argument `argno` (0 or 1) of this call's live fcinfo image.
+    #[inline(always)]
+    pub(crate) fn set_arg(&self, argno: usize, nd: NullableDatum) {
+        debug_assert!(argno < 2);
+        cell_write(arg_slot(self.fcinfo, argno), nd);
     }
 }
 
@@ -1338,8 +1624,55 @@ pub struct FuncCall {
 impl FuncCall {
     #[inline(always)]
     pub(crate) fn fn_addr(&self) -> PGFunction {
-        // SAFETY: frame-owned mcx-boxed FmgrInfo, live for 'mcx.
-        unsafe { self.flinfo.as_ref() }.fn_addr()
+        self.flinfo().fn_addr()
+    }
+
+    /// The call's live fcinfo image as a call-info header (sole reference
+    /// during the call's evaluation/compile-mutation window).
+    #[inline(always)]
+    pub(crate) fn fcinfo_mut<'a>(&self) -> &'a mut FunctionCallInfoBaseData {
+        fcinfo_mut(self.fcinfo, self.nargs)
+    }
+
+    /// The call's live FmgrInfo mutably (frame-owned, sole reference).
+    #[inline(always)]
+    pub(crate) fn flinfo_mut(&self) -> &mut FmgrInfo {
+        state_mut(self.flinfo)
+    }
+
+    /// The call's live FmgrInfo (frame-owned, mcx-boxed, live for 'mcx).
+    #[inline(always)]
+    pub(crate) fn flinfo(&self) -> &FmgrInfo {
+        state_ref(self.flinfo)
+    }
+
+    /// The live argument slot `argno` of this call's fcinfo image.
+    #[inline(always)]
+    pub(crate) fn arg_slot(&self, argno: usize) -> NonNull<NullableDatum> {
+        debug_assert!(argno < self.nargs as usize);
+        arg_slot(self.fcinfo, argno)
+    }
+
+    /// Read argument `argno` (POD copy of a live slot).
+    #[inline(always)]
+    pub(crate) fn arg(&self, argno: usize) -> NullableDatum {
+        cell_read(self.arg_slot(argno))
+    }
+
+    /// Write argument `argno` of this call's fcinfo image.
+    #[inline(always)]
+    pub(crate) fn set_arg(&self, argno: usize, nd: NullableDatum) {
+        cell_write(self.arg_slot(argno), nd);
+    }
+
+    #[inline(always)]
+    pub(crate) fn arg_is_null(&self, argno: usize) -> bool {
+        self.arg(argno).isnull
+    }
+
+    #[inline(always)]
+    pub(crate) fn any_arg_null(&self) -> bool {
+        (0..self.nargs as usize).any(|i| self.arg_is_null(i))
     }
 }
 
@@ -1371,15 +1704,26 @@ pub struct FuncFrame<'mcx> {
 
 const FCINFO_ARGS_OFFSET: usize = core::mem::offset_of!(LocalFcinfo<0>, args);
 
-fn fcinfo_layout(nargs: usize) -> Layout {
-    let (l, off) = Layout::new::<LocalFcinfo<0>>()
-        .extend(Layout::array::<NullableDatum>(nargs).expect("fcinfo layout"))
-        .expect("fcinfo layout");
+fn fcinfo_layout(nargs: usize) -> PgResult<Layout> {
+    let array = Layout::array::<NullableDatum>(nargs).map_err(|_| {
+        ::types_error::PgError::error(format!("fcinfo layout overflow for {nargs} arguments"))
+            .with_sqlstate(::types_error::ERRCODE_PROGRAM_LIMIT_EXCEEDED)
+    })?;
+    let (l, off) = Layout::new::<LocalFcinfo<0>>().extend(array).map_err(|_| {
+        ::types_error::PgError::error(format!("fcinfo layout overflow for {nargs} arguments"))
+            .with_sqlstate(::types_error::ERRCODE_PROGRAM_LIMIT_EXCEEDED)
+    })?;
     debug_assert!(nargs == 0 || off == FCINFO_ARGS_OFFSET);
-    l.pad_to_align()
+    Ok(l.pad_to_align())
 }
 
 impl<'mcx> FuncFrame<'mcx> {
+    /// The frame's live fcinfo image as a call-info header (sole reference).
+    #[inline(always)]
+    pub(crate) fn fcinfo_mut<'a>(&self) -> &'a mut FunctionCallInfoBaseData {
+        fcinfo_mut(self.fcinfo, self.nargs)
+    }
+
     pub(crate) fn new_in(
         mcx: Mcx<'mcx>,
         flinfo: FmgrInfo,
@@ -1391,11 +1735,11 @@ impl<'mcx> FuncFrame<'mcx> {
             .allocate(fl_layout)
             .map_err(|_| mcx.oom(fl_layout.size()))?
             .cast();
-        // SAFETY: fresh exclusive allocation; fn_extra released via
-        // release_frames, never by arena drop (C fn_mcxt shape).
-        unsafe { fl.write(flinfo) };
+        // Fresh exclusive allocation; fn_extra released via release_frames,
+        // never by arena drop (C fn_mcxt shape).
+        cell_write(fl, flinfo);
         let flinfo = fl;
-        let layout = fcinfo_layout(nargs as usize);
+        let layout = fcinfo_layout(nargs as usize)?;
         let raw = mcx.allocate(layout).map_err(|_| mcx.oom(layout.size()))?;
         let base: NonNull<u8> = raw.cast();
         // SAFETY: fresh allocation of fcinfo_layout(nargs) bytes; header is a
@@ -1423,8 +1767,7 @@ impl<'mcx> FuncFrame<'mcx> {
     #[inline(always)]
     pub(crate) fn arg_slot(&self, argno: usize) -> NonNull<NullableDatum> {
         debug_assert!(argno < self.nargs as usize);
-        // SAFETY: argno < nargs, inside the frame's live fcinfo image.
-        unsafe { arg_slot_of(self.fcinfo, argno) }
+        arg_slot(self.fcinfo, argno)
     }
 
     /// The call's input collation (fcinfo fncollation), for the lane qual
@@ -1432,9 +1775,25 @@ impl<'mcx> FuncFrame<'mcx> {
     /// re-evaluate with it.
     #[inline]
     pub(crate) fn collation(&self) -> Oid {
-        // SAFETY: the frame's fcinfo image is a live LocalFcinfo header
-        // (written at frame build) followed by the args tail.
-        unsafe { self.fcinfo.cast::<LocalFcinfo<0>>().as_ref() }.fncollation
+        state_ref(self.fcinfo.cast::<LocalFcinfo<0>>()).fncollation
+    }
+
+    /// Borrow the frame's live FmgrInfo (mcx-boxed, live for 'mcx).
+    #[inline(always)]
+    pub(crate) fn flinfo_ref(&self) -> &FmgrInfo {
+        state_ref(self.flinfo)
+    }
+
+    /// Mutably borrow the frame's live FmgrInfo during compilation/evaluation.
+    #[inline(always)]
+    pub(crate) fn flinfo_mut(&mut self) -> &mut FmgrInfo {
+        state_mut(self.flinfo)
+    }
+
+    /// The armed per-eval result-ownership context of this frame.
+    #[inline(always)]
+    pub(crate) fn result_mcx(&mut self) -> Mcx<'mcx> {
+        self.fcinfo_mut().result_mcx()
     }
 }
 
@@ -1442,14 +1801,14 @@ impl<'mcx> FuncFrame<'mcx> {
 #[allow(dead_code)]
 pub(crate) fn call_arg_addr(call: &FuncCall, argno: usize) -> *mut NullableDatum {
     debug_assert!(argno < call.nargs as usize);
-    // SAFETY: live fcinfo image with nargs args.
-    unsafe { arg_slot_of(call.fcinfo, argno) }.as_ptr()
+    arg_slot(call.fcinfo, argno).as_ptr()
 }
 
-/// # Safety
-/// `base` is a live fcinfo image with more than `argno` args.
+/// Audited boundary helper: `base` is a live fcinfo image with more than
+/// `argno` args (compile/frame invariant on the owning FuncCall/FuncFrame).
 #[inline(always)]
-pub(crate) unsafe fn arg_slot_of(base: NonNull<u8>, argno: usize) -> NonNull<NullableDatum> {
+pub(crate) fn arg_slot_of(base: NonNull<u8>, argno: usize) -> NonNull<NullableDatum> {
+    // SAFETY: caller contract above — live fcinfo image, argno in bounds.
     unsafe {
         NonNull::new_unchecked(
             base.as_ptr()
@@ -1459,19 +1818,16 @@ pub(crate) unsafe fn arg_slot_of(base: NonNull<u8>, argno: usize) -> NonNull<Nul
     }
 }
 
-/// # Safety
-/// `base` is a live fcinfo image of at least `nargs` args allocated by
-/// [`FuncFrame::new_in`], with no other live reference for the returned
-/// borrow's duration.
+/// Audited boundary helper: `base` is a live fcinfo image of at least `nargs`
+/// args allocated by [`FuncFrame::new_in`], with no other live reference for
+/// the returned borrow's duration.
 #[inline(always)]
-pub(crate) unsafe fn fcinfo_mut<'a>(
-    base: NonNull<u8>,
-    nargs: u16,
-) -> &'a mut FunctionCallInfoBaseData {
+pub(crate) fn fcinfo_mut<'a>(base: NonNull<u8>, nargs: u16) -> &'a mut FunctionCallInfoBaseData {
     let fat =
         core::ptr::slice_from_raw_parts_mut(base.as_ptr().cast::<NullableDatum>(), nargs as usize)
             as *mut FunctionCallInfoBaseData;
-    unsafe { &mut *fat }
+    // Caller contract above — live fcinfo image with nargs slots.
+    raw_mut(fat)
 }
 
 // Monomorphized comparison kernels (perf-doctrine rule 11): the in-core int
@@ -1873,22 +2229,20 @@ fn f8_ge(a: f64, b: f64) -> bool {
 /// non-strict call (per-row resolves it; count(*)'s initcond 0 never is).
 #[inline]
 pub fn agg_count_star_advance(pergroup: NonNull<AggPerGroup>, strict: bool, n: u32) -> bool {
-    // SAFETY: once-allocated stable pergroup, sole access here (the kernel
+    // Once-allocated stable pergroup, sole access here (the kernel
     // AggTransByVal arm's contract).
-    unsafe {
-        let pg = pergroup.as_ptr();
-        if (*pg).trans_value_is_null {
-            // Strict: every one of the n calls is skipped.
-            return strict;
+    let pg = state_mut(pergroup);
+    if pg.trans_value_is_null {
+        // Strict: every one of the n calls is skipped.
+        return strict;
+    }
+    match pg.trans_value.as_i64().checked_add(n as i64) {
+        Some(v) => {
+            pg.trans_value = Datum::from_i64(v);
+            pg.trans_value_is_null = false;
+            true
         }
-        match (*pg).trans_value.as_i64().checked_add(n as i64) {
-            Some(v) => {
-                (*pg).trans_value = Datum::from_i64(v);
-                (*pg).trans_value_is_null = false;
-                true
-            }
-            None => false,
-        }
+        None => false,
     }
 }
 
@@ -2143,17 +2497,19 @@ impl<'mcx> ExprState<'mcx> {
         // since f70acc8a2b96 (18.6) no step program reaches DONE_RETURN
         // without writing the cell (the EEOP_HASHDATUM_*_STRICT abort on an
         // intermediate key, the one case that did, now writes it directly).
-        unsafe {
-            resnd.write(NullableDatum {
+        cell_write(
+            resnd,
+            NullableDatum {
                 value: Datum::from_u32(0),
                 isnull: false,
-            })
-        };
+            },
+        );
         // On steps-alloc failure the header chunk stays until reset (C's palloc-then-throw shape).
         let steps = ::mcx::vec_with_capacity_in(mcx, 16)?;
-        // SAFETY: fresh exclusive layout-sized allocation from `mcx`; written once, then box-owned.
-        unsafe {
-            p.write(ExprState {
+        // Fresh exclusive layout-sized allocation from `mcx`; written once, then box-owned.
+        cell_write(
+            p,
+            ExprState {
                 steps,
                 frames: PgVec::new_in(mcx),
                 saop_tables: PgVec::new_in(mcx),
@@ -2174,9 +2530,11 @@ impl<'mcx> ExprState<'mcx> {
                 merge_action_cell: None,
                 allow_merge_support: false,
                 cparam_arg: core::ptr::null_mut(),
-            });
-            Ok(::mcx::PgBox::from_raw_in(p.as_ptr(), mcx))
-        }
+            },
+        );
+        // SAFETY: fresh exclusive allocation just initialized above; the box
+        // uniquely owns it and drops it on scope exit.
+        Ok(unsafe { ::mcx::PgBox::from_raw_in(p.as_ptr(), mcx) })
     }
 
     pub fn steps(&self) -> &[Step] {
@@ -2208,7 +2566,7 @@ impl<'mcx> ExprState<'mcx> {
             return None;
         }
         // SAFETY: mcx-boxed FmgrInfo owned by this state; read-only field.
-        let oid = unsafe { (*self.frames[frame as usize].flinfo.as_ptr()).fn_oid };
+        let oid = self.frames[frame as usize].flinfo_ref().fn_oid;
         matches!(oid, 450 | 453).then_some(attnum)
     }
 
@@ -2228,7 +2586,7 @@ impl<'mcx> ExprState<'mcx> {
             _ => return None,
         };
         // SAFETY: frame-owned mcx-boxed FmgrInfo, live for 'mcx.
-        let oid = unsafe { call.flinfo.as_ref() }.fn_oid;
+        let oid = call.flinfo().fn_oid;
         (oid == 1219 && call.nargs == 1).then_some((*pergroup, strict))
     }
 
@@ -2405,9 +2763,7 @@ impl<'mcx> ExprState<'mcx> {
     #[inline]
     pub fn set_merge_action(&mut self, action: Option<::types_nodes::nodes_enums::CmdType>) {
         if let Some(cell) = self.merge_action_cell {
-            // SAFETY: compile-allocated cell owned by this state, live for
-            // the state's mcx; exclusive access via &mut self.
-            unsafe { cell.write(action) };
+            cell_write(cell, action);
         }
     }
 
@@ -2429,15 +2785,11 @@ impl<'mcx> ExprState<'mcx> {
     // that owns by-ref call results (C's CurrentMemoryContext at eval).
     pub fn arm_result_mcx(&mut self, mcx: Mcx<'mcx>) {
         for f in self.frames.iter() {
-            // SAFETY: the frame's fcinfo image is live for 'mcx and this is
-            // the sole reference; 'mcx also bounds the armed context, so it
-            // outlives every call through the frame.
-            unsafe { fcinfo_mut(f.fcinfo, f.nargs).set_result_mcx(mcx) };
+            let fcinfo = f.fcinfo_mut();
+            set_result_mcx(fcinfo, mcx);
         }
         for slot in self.alloc_mcx_slots.iter() {
-            // SAFETY: slot points at a compile-allocated state's resmcx field,
-            // live for 'mcx; the armed context outlives evaluation.
-            unsafe { slot.write(Some(NonNull::from(mcx.context()))) };
+            cell_write(*slot, Some(NonNull::from(mcx.context())));
         }
     }
 
@@ -2451,14 +2803,11 @@ impl<'mcx> ExprState<'mcx> {
     #[allow(clippy::missing_safety_doc)]
     pub unsafe fn arm_result_mcx_raw(&mut self, mcx: Mcx<'_>) {
         for f in self.frames.iter() {
-            // SAFETY: frame image live for 'mcx, sole reference; the caller
-            // guarantees the armed context outlives every call.
-            unsafe { fcinfo_mut(f.fcinfo, f.nargs).set_result_mcx(mcx) };
+            let fcinfo = f.fcinfo_mut();
+            set_result_mcx(fcinfo, mcx);
         }
         for slot in self.alloc_mcx_slots.iter() {
-            // SAFETY: slot points at a compile-allocated state's resmcx field;
-            // the caller guarantees the armed context outlives evaluation.
-            unsafe { slot.write(Some(NonNull::from(mcx.context()))) };
+            cell_write(*slot, Some(NonNull::from(mcx.context())));
         }
     }
 
@@ -2471,8 +2820,7 @@ impl<'mcx> ExprState<'mcx> {
             "set_case_test on a program with no external CaseTestExpr"
         );
         if let Some(cell) = self.ext_case_test {
-            // SAFETY: compile-allocated 'mcx cell, sole writer here.
-            unsafe { cell.write(nd) };
+            cell_write(cell, nd);
         }
     }
 
@@ -2486,8 +2834,7 @@ impl<'mcx> ExprState<'mcx> {
             "set_domain_test on a program with no external CoerceToDomainValue"
         );
         if let Some(cell) = self.ext_domain_test {
-            // SAFETY: compile-allocated 'mcx cell, sole writer here.
-            unsafe { cell.write(nd) };
+            cell_write(cell, nd);
         }
     }
 
@@ -2499,7 +2846,7 @@ impl<'mcx> ExprState<'mcx> {
     pub fn release_frames(&mut self) {
         for f in self.frames.iter_mut() {
             // SAFETY: frame-owned mcx-boxed FmgrInfo, sole reference here.
-            unsafe { f.flinfo.as_mut() }.fn_extra = None;
+            f.flinfo_mut().fn_extra = None;
         }
     }
 

@@ -9,6 +9,7 @@ use types_core::{Oid, INT4OID};
 use types_error::{PgError, PgResult, ERRCODE_NULL_VALUE_NOT_ALLOWED};
 
 use crate::arrayops::{res_mcx, ResMcx};
+use crate::steps::{cells_slice, cells_slice_mut};
 
 pub struct JsonbSbsState {
     pub isassignment: bool,
@@ -22,6 +23,36 @@ pub struct JsonbSbsState {
     pub resmcx: ResMcx,
 }
 
+impl JsonbSbsState {
+    /// Compile-allocated per-subscript workspace, all `nupper` elements long.
+    fn workspace(&self) -> (&[NullableDatum], &[Oid]) {
+        let n = self.nupper as usize;
+        // compile initialized both arrays with nupper slots; exclusive &self.
+        (
+            cells_slice(self.upperindex, n),
+            cells_slice(self.index_oids, n),
+        )
+    }
+
+    /// Mutable workspace split: upper/oids immutable, converted index mutable.
+    fn workspace_mut(&mut self) -> (&[NullableDatum], &[Oid], &mut [Datum]) {
+        let n = self.nupper as usize;
+        // compile initialized all three arrays with nupper slots; disjoint
+        // allocations owned exclusively by this state.
+        (
+            cells_slice(self.upperindex, n),
+            cells_slice(self.index_oids, n),
+            cells_slice_mut(self.index, n),
+        )
+    }
+
+    /// Converted subscript index array written by `check_subscripts`.
+    fn index_image(&self) -> &[Datum] {
+        // compile initialized `index` with nupper slots; exclusive &self.
+        cells_slice(self.index, self.nupper as usize)
+    }
+}
+
 #[track_caller]
 #[cold]
 fn null_subscript_error() -> Box<PgError> {
@@ -33,19 +64,20 @@ fn null_subscript_error() -> Box<PgError> {
 
 pub fn check_subscripts(st: &mut JsonbSbsState) -> PgResult<bool> {
     let n = st.nupper as usize;
-    // SAFETY: compile allocated n slots in each array; single-threaded.
-    let upper = unsafe { core::slice::from_raw_parts(st.upperindex.as_ptr(), n) };
-    let oids = unsafe { core::slice::from_raw_parts(st.index_oids.as_ptr(), n) };
-    let index = unsafe { core::slice::from_raw_parts_mut(st.index.as_ptr(), n) };
-
-    if n > 0 && !upper[0].isnull && oids[0] == INT4OID {
+    let expect_array = {
+        let (upper, oids) = st.workspace();
+        n > 0 && !upper[0].isnull && oids[0] == INT4OID
+    };
+    if expect_array {
         st.expect_array = true;
     }
 
-    let mcx = res_mcx(&st.resmcx);
+    let mcx = res_mcx(&st.resmcx)?;
+    let isassignment = st.isassignment;
+    let (upper, oids, index) = st.workspace_mut();
     for i in 0..n {
         if upper[i].isnull {
-            if st.isassignment {
+            if isassignment {
                 return Err(null_subscript_error());
             }
             return Ok(false);
@@ -64,10 +96,8 @@ pub fn check_subscripts(st: &mut JsonbSbsState) -> PgResult<bool> {
 
 pub fn fetch(st: &mut JsonbSbsState, cur: NullableDatum) -> PgResult<NullableDatum> {
     debug_assert!(!cur.isnull);
-    let mcx = res_mcx(&st.resmcx);
-    // SAFETY: as check_subscripts.
-    let index = unsafe { core::slice::from_raw_parts(st.index.as_ptr(), st.nupper as usize) };
-    adt_jsonb::subs::subscript_fetch(mcx, cur.value, index)
+    let mcx = res_mcx(&st.resmcx)?;
+    adt_jsonb::subs::subscript_fetch(mcx, cur.value, st.index_image())
 }
 
 // jsonb_subscript_fetch_old: the regular fetch, except a null jsonb yields a
@@ -81,19 +111,16 @@ pub fn fetch_old(st: &mut JsonbSbsState, cur: NullableDatum) -> PgResult<()> {
         // whole jsonb is null, so any element is too
         st.prev = NullableDatum::null();
     } else {
-        let mcx = res_mcx(&st.resmcx);
-        // SAFETY: as check_subscripts.
-        let index = unsafe { core::slice::from_raw_parts(st.index.as_ptr(), st.nupper as usize) };
-        st.prev = adt_jsonb::subs::subscript_fetch(mcx, cur.value, index)?;
+        let mcx = res_mcx(&st.resmcx)?;
+        st.prev = adt_jsonb::subs::subscript_fetch(mcx, cur.value, st.index_image())?;
     }
     Ok(())
 }
 
 pub fn assign(st: &mut JsonbSbsState, cur: NullableDatum) -> PgResult<NullableDatum> {
-    let mcx = res_mcx(&st.resmcx);
-    // SAFETY: as check_subscripts.
-    let index = unsafe { core::slice::from_raw_parts(st.index.as_ptr(), st.nupper as usize) };
-    let d = adt_jsonb::subs::subscript_assign(mcx, cur, st.expect_array, index, st.replace)?;
+    let mcx = res_mcx(&st.resmcx)?;
+    let d =
+        adt_jsonb::subs::subscript_assign(mcx, cur, st.expect_array, st.index_image(), st.replace)?;
     Ok(NullableDatum {
         value: d,
         isnull: false,

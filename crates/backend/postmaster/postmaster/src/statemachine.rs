@@ -29,6 +29,7 @@ pub fn UpdatePMState(new_state: PMState) {
         "UpdatePMState",
     );
     instaux::note_pm_state(new_state as u8, with_pm(|pm| pm.fatal_error));
+    init_small::instaux::set_ha_local_primary(matches!(new_state, PMState::PM_RUN));
     with_pm(|pm| {
         pm.pm_state = new_state;
         // GL-GANGWEDGE-1: the shutdown-stall watchdog's progress stamp. Any
@@ -173,6 +174,8 @@ pub fn process_pm_shutdown_request() -> PgResult<()> {
                 "process_pm_shutdown_request",
             );
 
+            // W102: shutdown status updates stay best-effort (C LOG+continue):
+            // an unwritable/EIO postmaster.pid must never wedge a shutdown.
             miscinit::AddToDataDirLockFile(LOCK_FILE_LINE_PM_STATUS, PM_STATUS_STOPPING)?;
 
             let pm_state = with_pm(|pm| pm.pm_state);
@@ -196,6 +199,8 @@ pub fn process_pm_shutdown_request() -> PgResult<()> {
                 "process_pm_shutdown_request",
             );
 
+            // W102: shutdown status updates stay best-effort (C LOG+continue):
+            // an unwritable/EIO postmaster.pid must never wedge a shutdown.
             miscinit::AddToDataDirLockFile(LOCK_FILE_LINE_PM_STATUS, PM_STATUS_STOPPING)?;
 
             let pm_state = with_pm(|pm| pm.pm_state);
@@ -242,6 +247,8 @@ pub fn process_pm_shutdown_request() -> PgResult<()> {
                 2193,
                 "process_pm_shutdown_request",
             );
+            // W102: shutdown status updates stay best-effort (C LOG+continue):
+            // an unwritable/EIO postmaster.pid must never wedge a shutdown.
             miscinit::AddToDataDirLockFile(LOCK_FILE_LINE_PM_STATUS, PM_STATUS_STOPPING)?;
 
             PostmasterStateMachine()?;

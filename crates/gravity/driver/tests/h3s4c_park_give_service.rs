@@ -10,6 +10,10 @@
 //!   go on at once without the region, never giving the job back themselves; the service parks it.
 //!   Its own [[test]]: a #[global_allocator] (door 1, as the server counts it), process-wide knobs and hooks.
 
+// This test drives a mapped reservation's committed-tail pages, PROT_NONE tail closure and /proc maps: `map_reserved`,
+// `uncommit`, `protect_*` and `dontneed` are Linux-only (non-Linux regions are ordinary allocations with no `rw` extent).
+#![cfg(target_os = "linux")]
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -140,7 +144,7 @@ fn put_on_session(procno: u32) -> Put {
         memledger::bind_backend(procno, 9000 + procno);
         let acct = Acct::backend(procno);
         let s0 = account(acct);
-        let r = park_witness_region(SHARE, RESERVE, MORE);
+        let r = park_witness_region(SHARE, RESERVE, MORE).expect("witness region");
         let (p, len, rw) = (r.as_ptr() as usize, r.len(), r.writable());
         let (c0, r0) = (giveback::counts(), reaping());
         REGIONS.put(r);

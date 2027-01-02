@@ -707,7 +707,7 @@ pub(crate) fn front_qual(
         && s.scan
             .plan
             .lefttree
-            .and_then(|t| t.as_plan())
+            .and_then(|n| n.as_plan())
             .is_some_and(|t| t.plan_node_id == sub);
     shape.then_some(&s.bitmapqualorig)
 }

@@ -1793,7 +1793,7 @@ fn plannedstmt_plan_result_field_order_match_c() {
 
 #[test]
 fn plan_node_tag_round_trips() {
-    use crate::plannodes::{PlannedStmt, Result};
+    use crate::plannodes::{PlannedStmt, Result, TidRangeScan, TidScan, WindowAgg};
     let ctx = MemoryContext::new_bump("t");
     let mcx = ctx.mcx();
 
@@ -1809,6 +1809,39 @@ fn plan_node_tag_round_trips() {
     assert!(result.as_result().is_some());
     assert!(result.as_plan().is_some());
     assert!(result.as_planned_stmt().is_none());
+
+    let mut window = Node::build::<WindowAgg>(mcx).unwrap();
+    window.plan.plan_node_id = 11;
+    window.topWindow = true;
+    let window = window.seal();
+    assert_eq!(window.node_tag(), NodeTag::T_WindowAgg);
+    assert!(window.as_window_agg().is_some());
+    assert!(window.as_plan().is_some());
+    assert_eq!(window.as_plan().unwrap().plan_node_id, 11);
+    let mut mutated = false;
+    // SAFETY: the test uniquely owns this sealed node and derives no aliases.
+    unsafe {
+        window
+            .with_plan_mut(|p| {
+                mutated = true;
+                p.plan_node_id = 12;
+            })
+            .unwrap();
+    }
+    assert!(mutated);
+    assert_eq!(window.as_plan().unwrap().plan_node_id, 12);
+
+    let mut tid = Node::build::<TidScan>(mcx).unwrap();
+    tid.scan.plan.plan_node_id = 21;
+    let tid = tid.seal();
+    assert_eq!(tid.node_tag(), NodeTag::T_TidScan);
+    assert_eq!(tid.as_plan().map(|p| p.plan_node_id), Some(21));
+
+    let mut tid_range = Node::build::<TidRangeScan>(mcx).unwrap();
+    tid_range.scan.plan.plan_node_id = 22;
+    let tid_range = tid_range.seal();
+    assert_eq!(tid_range.node_tag(), NodeTag::T_TidRangeScan);
+    assert_eq!(tid_range.as_plan().map(|p| p.plan_node_id), Some(22));
 
     let q = Node::build::<crate::parsenodes::Query>(mcx).unwrap().seal();
     assert!(q.as_plan().is_none());
@@ -4194,4 +4227,114 @@ fn equal_utility_ddl_stmts_match_c_field_rules() {
         mk_drop_stmt(mcx, |_| {}),
         mk_drop_stmt(mcx, |s| s.missing_ok = true)
     ));
+}
+
+#[test]
+fn node_variant_registry_is_unique_and_matches_plan_tags() {
+    use crate::variants::{is_plan_tag, node_variants, PLAN_VARIANTS};
+    use std::collections::BTreeMap;
+
+    let mut tags: BTreeMap<u16, &'static str> = BTreeMap::new();
+    let mut types = BTreeSet::new();
+    for (ty, tag) in node_variants() {
+        assert!(types.insert(ty), "duplicate NodeVariant type {ty}");
+        let prev = tags.insert(tag as u16, ty);
+        assert!(prev.is_none(), "tag {tag:?} claimed by {prev:?} and {ty}");
+    }
+    // Every header node struct except the duplicate CollateClause is listed
+    // once; value nodes (Integer/Float/.../Bitmapset) live beside `Node`.
+    assert_eq!(types.len(), 314);
+
+    for &(ty, tag) in PLAN_VARIANTS {
+        let node_tag = node_variants()
+            .find(|(name, _)| *name == ty)
+            .map(|(_, tag)| tag);
+        assert_eq!(node_tag, Some(tag), "{ty} plan tag must match NodeVariant");
+        assert!(is_plan_tag(tag), "{ty} must be accepted by is_plan_tag");
+    }
+    assert_eq!(PLAN_VARIANTS.len(), 41);
+    for tag in [
+        NodeTag::T_Query,
+        NodeTag::T_PlannedStmt,
+        NodeTag::T_PlanRowMark,
+        NodeTag::T_PlanInvalItem,
+    ] {
+        assert!(!is_plan_tag(tag), "{tag:?} is not a plan tree node");
+    }
+}
+
+#[test]
+fn collate_clause_has_one_canonical_node_type() {
+    let ctx = MemoryContext::new_bump("t");
+    let mcx = ctx.mcx();
+    let rawnodes: crate::rawnodes::CollateClause<'_> = crate::primnodes::CollateClause {
+        arg: None,
+        collname: NodeList::nil(),
+        location: 3,
+    };
+    let node = Node::mk(mcx, rawnodes).unwrap();
+    assert_eq!(node.node_tag(), NodeTag::T_CollateClause);
+    assert_eq!(node.as_collate_clause().unwrap().location, 3);
+}
+
+#[test]
+fn list_safe_cell_writes_cover_empty_middle_and_concat_growth() {
+    let ctx = MemoryContext::new_bump("t");
+    let mcx = ctx.mcx();
+
+    let mut list = IntList::make2(mcx, 2, 4).unwrap();
+    // Insert at the front (empty shift range) and append at len.
+    list.insert_nth(mcx, 0, 1).unwrap();
+    list.insert_nth(mcx, 3, 5).unwrap();
+    list.lcons(mcx, 0).unwrap();
+    assert_eq!(list.as_slice(), &[0, 1, 2, 4, 5]);
+
+    // Concat across a capacity growth, and into an empty NIL list.
+    let tail = IntList::from_slice(mcx, &[6, 7, 8, 9, 10, 11]).unwrap();
+    list.concat(mcx, &tail).unwrap();
+    assert_eq!(list.as_slice(), &[0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11]);
+    let mut empty = IntList::nil();
+    empty.concat(mcx, &tail).unwrap();
+    assert_eq!(empty.as_slice(), &[6, 7, 8, 9, 10, 11]);
+    assert_eq!(empty.clone_in(mcx).unwrap().as_slice(), tail.as_slice());
+
+    // A zero-length shift followed by truncate leaves the live prefix intact.
+    let mut single = IntList::make1(mcx, 42).unwrap();
+    single.insert_nth(mcx, 0, 41).unwrap();
+    single.truncate(1);
+    assert_eq!(single.as_slice(), &[41]);
+}
+
+#[test]
+fn bitmapset_slice_mutations_cover_multiword_edges() {
+    let ctx = MemoryContext::new_bump("t");
+    let mcx = ctx.mcx();
+
+    let mut a = Bitmapset::empty();
+    a.add_range(mcx, 0, 130).unwrap();
+    assert_eq!(a.nwords(), 3);
+    assert!(!a.is_member(131));
+    a.del_member(130);
+    assert_eq!(a.nwords(), 3);
+    let mut single = Bitmapset::make_singleton(mcx, 130).unwrap();
+    assert_eq!(single.nwords(), 3);
+    single.del_member(130);
+    assert!(single.is_empty());
+    assert_eq!(single.nwords(), 0);
+
+    let mut b = a.clone_in(mcx).unwrap();
+    let extra = Bitmapset::make_singleton(mcx, 200).unwrap();
+    b.add_members(mcx, &extra).unwrap();
+    assert_eq!(a.subset_compare(&b), BmsComparison::BmsSubset1);
+    assert!(a.is_subset(&b));
+    b.int_members(&a);
+    assert!(b.equal(&a));
+    let diff = b.difference(&a, mcx).unwrap();
+    assert!(diff.is_empty());
+    b.del_members(&a);
+    assert!(b.is_empty());
+    assert_eq!(a.member_index(65), 65);
+    assert!(a.overlap_list(&[130, 65]));
+    assert!(!a.overlap_list(&[130, 131]));
+    assert!(!a.overlap_list(&[131, 132]));
 }

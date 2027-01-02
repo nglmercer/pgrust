@@ -1,0 +1,358 @@
+# pgrust postgres_exporter custom-queries configuration.
+#
+# Usage (postgres_exporter v0.11+; --extend.query-path is deprecated upstream
+# but still supported in v0.11.x and live-tested in v0.21.1 on 2026-12-22;
+# see deploy/monitoring/README.md and docs/production/observability-live-results.md):
+#
+#   postgres_exporter \
+#     --extend.query-path=deploy/monitoring/postgres_exporter.yml \
+#     --datasource.uri=/run/pgrust:5432/postgres?sslmode=disable \
+#     --datasource.user-file=/etc/pgrust/exporter-user
+#
+# NOTE: This file is the legacy custom-query YAML (--extend.query-path), NOT
+# postgres_exporter's auth_modules `--config.file`. Keep `--metric-prefix` at
+# its default `pg`: postgres_exporter names custom-query metrics as
+# `<namespace>_<column>`, where the namespace is this top-level query key with
+# the first "pg" replaced by --metric-prefix. Every key below starts with
+# `pgrust_`, so with the default prefix the exposed metric names match the
+# `pgrust_*` contract names in deploy/monitoring/alerts.yml exactly.
+#
+# Every query is read-only and uses only views/functions verified in
+# crates/bin/initdb/share/system_views.sql and deploy/monitoring/queries.sql,
+# except the W229 pgrust_memory_pool* queries which read the optional
+# pgrust_memory_pool view created by scripts/memory-broker-views.sql (apply it
+# as superuser first, or remove those query keys from a deployment copy).
+# The same SQL is in deploy/monitoring/metrics_queries.sql for manual psql
+# verification. Grant the exporter role pg_read_all_stats (or use postgres
+# over the local socket) so activity/replication fields are visible:
+#
+#   CREATE ROLE pgrust_monitor LOGIN;
+#   GRANT pg_read_all_stats TO pgrust_monitor;
+#
+# The monitoring role's own connection is included in pgrust_connections_current
+# (matching max_connections accounting). No password/conninfo is selected.
+#
+# Metric map (alert -> metric):
+#   PgrustConnectionsHigh/Critical       pgrust_connections_current, pgrust_connections_max
+#   PgrustAdmissionGateWaiting           pgrust_admission_gate_waiters
+#   PgrustLongRunningQueries             pgrust_active_queries_over_60s
+#   PgrustChecksumFailure                pgrust_checksum_failures_total{datname}
+#   PgrustReplicationLagHigh/Critical    pgrust_replication_lag_seconds{application_name}
+#   PgrustReplicationBroken              pgrust_replication_streaming_standbys,
+#                                        pgrust_replication_expected_standbys
+#   PgrustWalReceiverDown                pgrust_wal_receiver_connected
+#   PgrustWalArchiverFailing             pgrust_wal_archiver_failing
+#
+# Diagnostic (no alert rule; W229 optional pgrust_memory_pool view):
+#   pgrust_memory_pool_*                 pool bytes/flags/warm split/in-use tags/
+#                                        idle-tail counters/resident/allocator
+#
+# Not covered here (see README.md): admission connection-queue depth has no SQL
+# view (only `pgrust: admission stats` NOTICE output); log/artifact/drill/
+# healthcheck/TLS/disk signals are exported by pgrust_metrics_watcher.sh.
+
+pgrust_connections:
+  query: |
+    SELECT
+      COALESCE(SUM(CASE WHEN backend_type = 'client backend' THEN 1 ELSE 0 END), 0) AS "current",
+      CAST(current_setting('max_connections') AS integer) AS "max"
+    FROM pg_stat_activity
+  master: true
+  metrics:
+    - current:
+        usage: "GAUGE"
+        description: "Current client backend sessions in pg_stat_activity"
+    - max:
+        usage: "GAUGE"
+        description: "Configured max_connections"
+
+pgrust_admission_gate:
+  query: |
+    SELECT COUNT(*) AS waiters
+    FROM pg_stat_activity
+    WHERE wait_event_type = 'Extension'
+      AND wait_event = 'MaxActiveQueries'
+  master: true
+  metrics:
+    - waiters:
+        usage: "GAUGE"
+        description: "Transactions waiting at the D1 max_active_queries admission gate"
+
+pgrust_active_queries:
+  query: |
+    SELECT COUNT(*) AS over_60s
+    FROM pg_stat_activity
+    WHERE state = 'active'
+      AND query_start IS NOT NULL
+      AND pid <> pg_backend_pid()
+      AND now() - query_start > interval '60 seconds'
+  master: true
+  metrics:
+    - over_60s:
+        usage: "GAUGE"
+        description: "Active client queries running longer than 60 seconds"
+
+# checksum_failures is NULL when data checksums are disabled. Rows with NULL
+# are intentionally omitted so the alert stays silent rather than false-firing.
+pgrust_checksum_failures:
+  query: |
+    SELECT datname, checksum_failures AS total
+    FROM pg_stat_database
+    WHERE datname IS NOT NULL
+      AND checksum_failures IS NOT NULL
+  master: true
+  metrics:
+    - datname:
+        usage: "LABEL"
+        description: "Database name"
+    - total:
+        usage: "COUNTER"
+        description: "Data page checksum failures reported by pg_stat_database"
+
+# Aggregate per application_name so multiple standbys sharing a name do not
+# emit duplicate label sets (Prometheus rejects duplicate series).
+pgrust_replication_lag:
+  query: |
+    SELECT application_name,
+           COALESCE(MAX(EXTRACT(EPOCH FROM replay_lag)), 0)::double precision AS seconds
+    FROM (
+      SELECT COALESCE(application_name, '') AS application_name, replay_lag
+      FROM pg_stat_replication
+    ) AS replication
+    GROUP BY application_name
+  master: true
+  metrics:
+    - application_name:
+        usage: "LABEL"
+        description: "Standby application_name"
+    - seconds:
+        usage: "GAUGE"
+        description: "Maximum standby replay lag in seconds (0 when replay_lag is NULL)"
+
+# Edit the literal 0 to the number of standbys you expect to enable
+# PgrustReplicationBroken (0 keeps that rule disabled). Empty pg_stat_replication
+# still returns one row with streaming_standbys=0.
+pgrust_replication:
+  query: |
+    SELECT
+      COALESCE(SUM(CASE WHEN state = 'streaming' THEN 1 ELSE 0 END), 0) AS streaming_standbys,
+      0 AS expected_standbys
+    FROM pg_stat_replication
+  master: true
+  metrics:
+    - streaming_standbys:
+        usage: "GAUGE"
+        description: "Standbys in pg_stat_replication with state='streaming'"
+    - expected_standbys:
+        usage: "GAUGE"
+        description: "Configured expected standby count (0 disables PgrustReplicationBroken)"
+
+# Emits a row only while this server is in recovery: on a primary the metric is
+# absent (avoiding a false critical alert), on a standby it is 1 for streaming or
+# 0 when pg_stat_wal_receiver is empty/not streaming. conninfo is never selected.
+pgrust_wal_receiver:
+  query: |
+    SELECT CASE
+             WHEN EXISTS (
+               SELECT 1 FROM pg_stat_wal_receiver WHERE status = 'streaming'
+             ) THEN 1 ELSE 0
+           END AS connected
+    FROM (SELECT 1 AS probe) AS probe_row
+    WHERE pg_is_in_recovery()
+  master: true
+  metrics:
+    - connected:
+        usage: "GAUGE"
+        description: "1 when standby pg_stat_wal_receiver.status='streaming', else 0; absent on primary"
+
+# 0 when archive_mode=off; otherwise 1 when the latest archiver failure is newer
+# than the latest success (or no success exists yet).
+pgrust_wal_archiver:
+  query: |
+    SELECT CASE
+             WHEN current_setting('archive_mode') = 'off' THEN 0
+             WHEN last_failed_time IS NOT NULL
+                  AND (last_archived_time IS NULL OR last_failed_time > last_archived_time)
+               THEN 1
+             ELSE 0
+           END AS failing
+    FROM pg_stat_archiver
+  master: true
+  metrics:
+    - failing:
+        usage: "GAUGE"
+        description: "1 when WAL archiving is enabled and the latest attempt failed"
+
+# W229: Hearth page-pool accounting from the optional pgrust_memory_pool view
+# (scripts/memory-broker-views.sql, OID 9082). A superuser must apply that
+# script on the target database before these queries emit samples. These are
+# diagnostic gauges (the existing 10 alert-contract SQL metrics are unchanged;
+# no new alert rule consumes these). Non-numeric allocator rows (allocator,
+# allocator_env, allocator_env_unknown) are not cast. Idle-tail counters are
+# cumulative since server start and are exported as gauges with "_total"
+# names; use rate()/increase() on them only with that semantics in mind.
+pgrust_memory_pool:
+  query: |
+    WITH p AS (
+      SELECT kind, name, CAST(value AS double precision) AS num
+      FROM pgrust_memory_pool
+      WHERE kind IN ('pool', 'warm', 'idle_tail')
+         OR (kind = 'allocator' AND name IN ('hearth_default', 'global_build'))
+    )
+    SELECT
+      MAX(CASE WHEN kind = 'pool' AND name = 'allocates' THEN num END) AS pool_allocates,
+      MAX(CASE WHEN kind = 'pool' AND name = 'on' THEN num END) AS pool_on,
+      MAX(CASE WHEN kind = 'allocator' AND name = 'hearth_default' THEN num END) AS hearth_default,
+      MAX(CASE WHEN kind = 'allocator' AND name = 'global_build' THEN num END) AS global_build,
+      MAX(CASE WHEN kind = 'pool' AND name = 'claimed' THEN num END) AS claimed_bytes,
+      MAX(CASE WHEN kind = 'pool' AND name = 'warm_free' THEN num END) AS warm_free_bytes,
+      MAX(CASE WHEN kind = 'pool' AND name = 'lazy_committed' THEN num END) AS lazy_committed_bytes,
+      MAX(CASE WHEN kind = 'pool' AND name = 'in_use_total' THEN num END) AS in_use_total_bytes,
+      MAX(CASE WHEN kind = 'pool' AND name = 'moved_vmas' THEN num END) AS moved_vmas_bytes,
+      MAX(CASE WHEN kind = 'pool' AND name = 'warm_target' THEN num END) AS warm_target_bytes,
+      MAX(CASE WHEN kind = 'idle_tail' AND name = 'default' THEN num END) AS idle_tail_default,
+      MAX(CASE WHEN kind = 'idle_tail' AND name = 'switch' THEN num END) AS idle_tail_switch,
+      MAX(CASE WHEN kind = 'idle_tail' AND name = 'active' THEN num END) AS idle_tail_active,
+      MAX(CASE WHEN kind = 'idle_tail' AND name = 'cuts' THEN num END) AS idle_tail_cuts_total,
+      MAX(CASE WHEN kind = 'idle_tail' AND name = 'runs' THEN num END) AS idle_tail_runs_total,
+      MAX(CASE WHEN kind = 'idle_tail' AND name = 'bytes' THEN num END) AS idle_tail_bytes_total,
+      MAX(CASE WHEN kind = 'idle_tail' AND name = 'defers' THEN num END) AS idle_tail_defers_total,
+      MAX(CASE WHEN kind = 'idle_tail' AND name = 'splits' THEN num END) AS idle_tail_splits_total,
+      MAX(CASE WHEN kind = 'idle_tail' AND name = 'stops' THEN num END) AS idle_tail_stops_total,
+      MAX(CASE WHEN kind = 'idle_tail' AND name = 'ns' THEN num END) AS idle_tail_ns_total,
+      MAX(CASE WHEN kind = 'idle_tail' AND name = 'max_ns' THEN num END) AS idle_tail_max_ns
+    FROM p
+  master: true
+  metrics:
+    - pool_allocates:
+        usage: "GAUGE"
+        description: "1 when Hearth PoolAlloc serves the process (0 under mimalloc or pool-off builds)"
+    - pool_on:
+        usage: "GAUGE"
+        description: "1 when the Hearth pool reservation is initialized and on"
+    - hearth_default:
+        usage: "GAUGE"
+        description: "1 when Hearth is the per-architecture allocator default"
+    - global_build:
+        usage: "GAUGE"
+        description: "1 when this binary compiled pagepool-global (PoolAlloc) in"
+    - claimed_bytes:
+        usage: "GAUGE"
+        description: "RAM claimed from the OS by the Hearth pool and not yet released"
+    - warm_free_bytes:
+        usage: "GAUGE"
+        description: "Free pool bytes kept warm: warm zero+dirty+central+shelved+dead"
+    - lazy_committed_bytes:
+        usage: "GAUGE"
+        description: "Committed bytes of live lazy spans"
+    - in_use_total_bytes:
+        usage: "GAUGE"
+        description: "Live pool bytes in use across all tags (sum of pgrust_memory_pool_in_use_bytes)"
+    - moved_vmas_bytes:
+        usage: "GAUGE"
+        description: "Pool superpages moved into the frame zone and not yet back"
+    - warm_target_bytes:
+        usage: "GAUGE"
+        description: "The claimer's current warm target bytes"
+    - idle_tail_default:
+        usage: "GAUGE"
+        description: "1 when the Linux Hearth idle-tail default is on (0 elsewhere)"
+    - idle_tail_switch:
+        usage: "GAUGE"
+        description: "1 when PGRUST_POOL_IDLE_TAIL is on as read by the pool"
+    - idle_tail_active:
+        usage: "GAUGE"
+        description: "1 when idle-tail release is effective now (pool on and switch on)"
+    - idle_tail_cuts_total:
+        usage: "GAUGE"
+        description: "Cumulative idle tail-cut passes"
+    - idle_tail_runs_total:
+        usage: "GAUGE"
+        description: "Cumulative small runs whose tail pages idle cuts gave back"
+    - idle_tail_bytes_total:
+        usage: "GAUGE"
+        description: "Cumulative resident bytes returned to the OS by idle tail cuts"
+    - idle_tail_defers_total:
+        usage: "GAUGE"
+        description: "Cumulative idle cuts deferred while the purger splits a huge folio"
+    - idle_tail_splits_total:
+        usage: "GAUGE"
+        description: "Cumulative purger splits made for idle tail cuts"
+    - idle_tail_stops_total:
+        usage: "GAUGE"
+        description: "Cumulative idle cuts stopped at their time budget with runs left"
+    - idle_tail_ns_total:
+        usage: "GAUGE"
+        description: "Cumulative nanoseconds spent in idle tail cuts"
+    - idle_tail_max_ns:
+        usage: "GAUGE"
+        description: "Longest single idle tail cut in nanoseconds"
+
+# Resident bytes/age are NULL before the first present sweep (and when the pool
+# is off). HAVING COUNT(*) > 0 makes the row absent instead of emitting NULL.
+pgrust_memory_pool_resident:
+  query: |
+    SELECT
+      MAX(CASE WHEN name = 'bytes' THEN CAST(value AS double precision) END) AS bytes,
+      MAX(CASE WHEN name = 'age_ms' THEN CAST(value AS double precision) END) AS age_ms
+    FROM pgrust_memory_pool
+    WHERE kind = 'resident'
+      AND value IS NOT NULL
+    HAVING COUNT(*) > 0
+  master: true
+  metrics:
+    - bytes:
+        usage: "GAUGE"
+        description: "Resident Hearth pool bytes (present less metadata) from the last purger sweep"
+    - age_ms:
+        usage: "GAUGE"
+        description: "Age in milliseconds of the last published present sweep"
+
+# Warm-free split by pool part (zero/dirty/central/shelved/dead/stranded/parked/waste).
+pgrust_memory_pool_warm:
+  query: |
+    SELECT name AS part,
+           CAST(value AS double precision) AS bytes
+    FROM pgrust_memory_pool
+    WHERE kind = 'warm'
+  master: true
+  metrics:
+    - part:
+        usage: "LABEL"
+        description: "Warm-free split part (zero, dirty, central, shelved, dead, stranded, parked, waste)"
+    - bytes:
+        usage: "GAUGE"
+        description: "Free pool bytes in this warm part"
+
+# Live pool bytes by tag (other, mcx, region, program, op, claim, build, part, dict, cond, l2, small, frame, buffer, heap, cache).
+pgrust_memory_pool_in_use:
+  query: |
+    SELECT name AS tag,
+           CAST(value AS double precision) AS bytes
+    FROM pgrust_memory_pool
+    WHERE kind = 'in_use'
+  master: true
+  metrics:
+    - tag:
+        usage: "LABEL"
+        description: "Pool allocation tag (16 bounded names from pagepool::Tag::ALL)"
+    - bytes:
+        usage: "GAUGE"
+        description: "Live pool bytes held by this tag"
+
+# Allocator choice as an info gauge: 1 series labelled allocator="hearth" or "mimalloc".
+pgrust_memory_pool_allocator:
+  query: |
+    SELECT value AS allocator,
+           1 AS info
+    FROM pgrust_memory_pool
+    WHERE kind = 'allocator'
+      AND name = 'allocator'
+  master: true
+  metrics:
+    - allocator:
+        usage: "LABEL"
+        description: "Allocator serving this process: hearth or mimalloc"
+    - info:
+        usage: "GAUGE"
+        description: "Always 1; the allocator label carries the choice"

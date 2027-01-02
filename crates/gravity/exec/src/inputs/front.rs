@@ -964,7 +964,7 @@ impl<'p> W<'_, 'p> {
             T_SetOp => {
                 let o = n.as_set_op()?;
                 let rows =
-                    |c: Option<Node<'p>>| c.and_then(|c| c.as_plan()).map_or(0, Builder::rows);
+                    |c: Option<Node<'p>>| c.and_then(|n| n.as_plan()).map_or(0, Builder::rows);
                 self.put((
                     o.cmd,
                     o.strategy,
@@ -1160,7 +1160,7 @@ impl<'p> W<'_, 'p> {
                 // a catalog lookup's build rows (join.rs `map_catalog`: its inner's, V4R-481)
                 let inner = p
                     .righttree
-                    .and_then(|c| c.as_plan())
+                    .and_then(|n| n.as_plan())
                     .map_or(0, Builder::rows);
                 self.put((
                     j.join.jointype as u32,
@@ -1827,7 +1827,7 @@ impl<'p> W<'_, 'p> {
                             .then(|| self.stmt.subplans.nth(i))
                             .flatten()
                     });
-                    self.put(root.and_then(|r| r.as_plan()).map_or(0, Builder::rows));
+                    self.put(root.and_then(|n| n.as_plan()).map_or(0, Builder::rows));
                 }
                 self.arg(x.testexpr, c, tag)?;
                 self.args(&x.args, c, tag)?;

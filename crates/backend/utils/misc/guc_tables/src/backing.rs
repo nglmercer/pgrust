@@ -627,7 +627,7 @@ int_var!(
     I_server_version_num,
     server_version_num,
     set_server_version_num,
-    180006
+    crate::consts::PG_VERSION_NUM
 ); // PG_VERSION_NUM
 int_var!(
     I_shared_memory_size_mb,
@@ -1246,4 +1246,16 @@ string_var!(
     pgrust_instance_aux_state_file,
     set_pgrust_instance_aux_state_file,
     Some("pgrust_instance_aux.state")
+);
+string_var!(
+    CELL_pgrust_ha_lease_file,
+    pgrust_ha_lease_file,
+    set_pgrust_ha_lease_file,
+    Some("")
+);
+int_var!(
+    I_pgrust_ha_lease_safety_margin_ms,
+    pgrust_ha_lease_safety_margin_ms,
+    set_pgrust_ha_lease_safety_margin_ms,
+    500
 );

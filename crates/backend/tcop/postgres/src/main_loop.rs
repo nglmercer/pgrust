@@ -37,10 +37,12 @@ const EOF: i32 = pqcomm::EOF;
 const PQ_SMALL_MESSAGE_LIMIT: i32 = 10000;
 const PQ_LARGE_MESSAGE_LIMIT: i32 = 0x3fffffff - 1; /* MaxAllocSize - 1 */
 
-// MessageContext's first block (C: ALLOCSET_DEFAULT_INITSIZE, 8 kB). It is kept across the
-// per-message reset, so it is sized to hold a short statement's parse, analysis and plan: such a
-// message then takes and frees no block.
-const MESSAGE_CONTEXT_INIT_SIZE: usize = 64 * 1024;
+// MessageContext's first block: kept across the per-message reset and sized for a short
+// statement's parse, analysis and plan. W128 cut the 64 KiB keeper to 16 KiB; W239 further
+// aligns it with C's ALLOCSET_DEFAULT_INITSIZE (8 KiB): 1,040 B live at idle, a short
+// message still takes and frees no block, and a longer message grows additional blocks
+// that the reset drops (the keeper stays 8 KiB).
+const MESSAGE_CONTEXT_INIT_SIZE: usize = 8 * 1024;
 
 fn SocketBackend(in_buf: &mut StringInfo<'_>) -> PgResult<i32> {
     // HOLD_CANCEL_INTERRUPTS() ... RESUME_CANCEL_INTERRUPTS(): a query cancel
@@ -1158,6 +1160,9 @@ fn run_one_iteration_inner<'mcx>(mcx: Mcx<'mcx>, state: &mut LoopState) -> PgRes
 
     check_for_interrupts()?;
     set_doing_command_read(false);
+    if let Some(err) = init_small::instaux::ha_write_gate_error() {
+        return Err(err);
+    }
 
     if interrupt::ConfigReloadPending() {
         interrupt::SetConfigReloadPending(false);

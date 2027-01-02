@@ -377,7 +377,7 @@ fn spec(
     let child = plan
         .plan
         .lefttree
-        .and_then(|c| c.as_plan())
+        .and_then(|n| n.as_plan())
         .ok_or_else(|| glue::internal("gravity: a WindowAgg without its child"))?;
     // D1354: an equal VOLATILE window function is its own entry (PG's contain_volatile_functions, as lowering's facts
     // read it); lowering's count rides in the arg's bits 40..56, a different reading an internal error, never a layout

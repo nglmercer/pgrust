@@ -251,7 +251,9 @@ pub fn check_ssl_key_file_permissions(ssl_key_file: &str, is_server_start: bool)
             return Ok(false);
         }
 
-        let mode = st.st_mode as u32;
+        // Keep everything in libc::mode_t (u16 on macOS, u32 on Linux); all
+        // the S_* masks have that type too, so no cast is needed either way.
+        let mode = st.st_mode;
         let irwxg = libc::S_IRWXG;
         let irwxo = libc::S_IRWXO;
         let iwgrp = libc::S_IWGRP;

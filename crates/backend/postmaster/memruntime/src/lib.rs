@@ -831,14 +831,13 @@ pub fn limit_at_start() -> (u64, &'static str) {
 fn warn_line(msg: &str, hint: &str, func: &'static str) {
     let line = format!("memory watchdog: {msg}");
     // unwind-ok: log-then-die
-    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = elog::ereport(types_error::WARNING)
             .errmsg(line.clone())
             .errhint(hint.to_string())
             .finish(types_error::ErrorLocation::new("memruntime", 0, func));
-    }))
-    .is_err()
-    {
+    })) {
+        elog::resume_if_exit_panic(payload);
         elog::write_stderr(&format!("WARNING:  {line}\nHINT:  {hint}\n"));
     }
 }
@@ -1003,19 +1002,76 @@ fn c_library_in_use() -> Option<u64> {
 /// on present.rs's SWEEPING; a reader meanwhile takes the sweep's result), and present_fresh shares a sweep under 250 ms
 /// old: at most ~4 sweeps a second whatever the number of readers (~40 ms CPU a second at a 10.9 GB-present pool).
 fn allocator_resident() -> Option<usize> {
-    let maps = present_in(&read_text("/proc/self/maps")?, |n| n == "[anon:mimalloc]")?;
+    let maps_text = read_text("/proc/self/maps")?;
+    let named_any = named_ranges(&maps_text, &|n| n == "[anon:mimalloc]")
+        .next()
+        .is_some();
+    let pool_on = pagepool::on();
+    let mut source: &'static str;
+    let maps = if named_any {
+        source = if pool_on {
+            "named_mappings+hearth_present"
+        } else {
+            "named_mappings"
+        };
+        present_in(&maps_text, |n| n == "[anon:mimalloc]")?
+    } else if !pagepool::pool_allocates() && allocarena::general_arenas() > 0 {
+        // W237: kernels without PR_SET_VMA_ANON_NAME show no [anon:mimalloc] names. Under mimalloc fall back to the
+        // pgrust arenas' committed 64 KiB slices (mincore only committed ranges). Under Hearth the pool's present
+        // sweep is the allocator resident measure; no fallback needed.
+        source = "allocarena_committed_slices";
+        present_committed_ranges()?
+    } else if pagepool::pool_allocates() {
+        source = "hearth_pool_present";
+        0
+    } else {
+        return None;
+    };
     let mut pool = 0;
-    let r = with_pool(maps, pagepool::on(), || {
+    let r = with_pool(maps, pool_on, || {
         pagepool::present_fresh().inspect(|&p| pool = p)
     });
+    if r.is_some() && pool_on {
+        source = match source {
+            "named_mappings" => "named_mappings+hearth_present",
+            "allocarena_committed_slices" => "allocarena_committed_slices+hearth_present",
+            other => other,
+        };
+    }
+    if r.is_none() {
+        source = "unavailable";
+    }
+    RESIDENT_SOURCE.with(|c| c.set(source));
     RESIDENT_SPLIT.with(|c| c.set(r.map(|_| (maps, pool))));
     r
+}
+
+/// W237: present bytes over the pgrust arenas' committed slices (the fallback when VMA naming is unavailable under
+/// mimalloc). Reads only the committed 64 KiB slices via mincore; None if mincore refuses or the mapping is gone.
+fn present_committed_ranges() -> Option<usize> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(1 << 16).ok()?;
+    buf.resize(1 << 16, 0u8);
+    let mut total = 0usize;
+    let mut failed = false;
+    allocarena::for_each_committed_range(|lo, len| {
+        if failed {
+            return;
+        }
+        match pagegive::resident_bytes(lo, lo.saturating_add(len), &mut buf) {
+            Some(n) => total = total.saturating_add(n),
+            None => failed = true,
+        }
+    });
+    (!failed).then_some(total)
 }
 
 std::thread_local! {
     /// pppress: this thread's last `allocator_resident` reading as its two terms (mimalloc's named mappings' present
     /// bytes, the pool's present bytes), `take_allocator_resident_split`.
     static RESIDENT_SPLIT: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+    /// W237: where the last `allocator_resident` reading's allocator term came from.
+    static RESIDENT_SOURCE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("unavailable") };
 }
 
 /// pppress (the memory view's 'mimalloc_resident'): this thread's last `allocator_resident` reading as (maps, pool),
@@ -1023,6 +1079,140 @@ std::thread_local! {
 /// second /proc/self/maps read). maps + pool = the reading.
 pub fn take_allocator_resident_split() -> Option<(usize, usize)> {
     RESIDENT_SPLIT.with(|c| c.take())
+}
+
+/// W237: the source label of this thread's last `allocator_resident` reading (named mimalloc mappings, allocarena
+/// committed-slice fallback, hearth pool present, their combinations, or unavailable).
+pub fn take_allocator_resident_source() -> &'static str {
+    RESIDENT_SOURCE.with(|c| c.replace("unavailable"))
+}
+
+/// W237: the allocator-retained decomposition shown by `pgrust: memctx` and the optional `pgrust_memory_pool` view
+/// (kind `retained`). `allocator_resident` is the same read the memory views use: mimalloc's named-mapping present
+/// pages plus the Hearth pool's present bytes; `allocator_live` is the allocator's own live-block count only when
+/// `PGRUST_ALLOC_COUNT=1` armed it, else `None` and `accounts_heap` (door 1's live account bytes) is used. `retained`
+/// is `allocator_resident - live_used` (via `memledger::arena::retained_of`, never below 0); `pool_present_free` is the
+/// Hearth present sweep's directly measured free-run bytes, a lower bound on free resident pool pages that excludes
+/// thread shelves, central lists and small-tier free slots. Honest source/quality fields make clear this is an
+/// accounting composition, not an allocator-internal statistic on Hearth.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AllocatorAccounting {
+    pub allocator: &'static str,
+    pub allocator_resident: Option<usize>,
+    pub mimalloc_resident: Option<usize>,
+    pub pool_present: Option<usize>,
+    pub pool_present_free: Option<usize>,
+    pub allocator_live: Option<usize>,
+    pub accounts_heap: u64,
+    pub not_resident_heap: u64,
+    pub given_back: u64,
+    pub live_used: u64,
+    pub live_source: &'static str,
+    pub resident_source: &'static str,
+    pub retained: Option<u64>,
+}
+
+/// Read the allocator-retained decomposition now. Read-only; the allocator resident probe runs its normal maps +
+/// mincore + fresh pool present sweep on this thread, so call it only from view/diagnostic paths.
+pub fn allocator_accounting() -> AllocatorAccounting {
+    let allocator = if pagepool::pool_allocates() {
+        "hearth"
+    } else {
+        "mimalloc"
+    };
+    let mut heap = 0i64;
+    memledger::for_each_row(|r| {
+        heap = heap.wrapping_add(r.account_bytes.wrapping_sub(r.mapped_bytes));
+    });
+    let (nr_heap, _nr_mapped) = memledger::not_resident_bytes();
+    let given = memledger::given_back_bytes();
+    let counted = mcx::governor::allocator_in_use().map(|b| b.min(i64::MAX as usize) as i64);
+    let _ = take_allocator_resident_split();
+    let alloc_resident =
+        mcx::governor::probe_allocator_resident().map(|b| b.min(i64::MAX as usize) as i64);
+    let split = alloc_resident.and(take_allocator_resident_split());
+    let resident_source = if alloc_resident.is_some() {
+        take_allocator_resident_source()
+    } else {
+        "unavailable"
+    };
+    let mimalloc_resident = split.map(|(maps, _)| maps);
+    let pool_present = split.map(|(_, pool)| pool);
+    let pool_present_free = if split.is_some() && pagepool::on() {
+        pagepool::free_present()
+    } else {
+        None
+    };
+    let live_source = if counted.is_some() {
+        "allocator_count"
+    } else {
+        "accounts_door1"
+    };
+    let charged_live = counted.map_or(heap, |c| c.wrapping_sub(given));
+    let retained = alloc_resident
+        .map(|r| memledger::arena::retained_of(r, charged_live, nr_heap).max(0) as u64);
+    let live_used = if counted.is_some() {
+        charged_live
+    } else {
+        heap
+    }
+    .max(0) as u64;
+    AllocatorAccounting {
+        allocator,
+        allocator_resident: alloc_resident.map(|v| v.max(0) as usize),
+        mimalloc_resident,
+        pool_present,
+        pool_present_free,
+        allocator_live: counted.map(|v| v.max(0) as usize),
+        accounts_heap: heap.max(0) as u64,
+        not_resident_heap: nr_heap.max(0) as u64,
+        given_back: given.max(0) as u64,
+        live_used,
+        live_source,
+        resident_source,
+        retained,
+    }
+}
+
+/// Append the bounded `pgrust: memctx` allocator-retained line (no `memctx: ` prefix) from `AllocatorAccounting`.
+pub fn write_memctx_allocator_retained(
+    out: &mut dyn core::fmt::Write,
+    a: &AllocatorAccounting,
+) -> core::fmt::Result {
+    fn opt(out: &mut dyn core::fmt::Write, v: Option<usize>) -> core::fmt::Result {
+        match v {
+            Some(n) => write!(out, "{n}"),
+            None => out.write_str("na"),
+        }
+    }
+    write!(
+        out,
+        "allocator_retained allocator={} resident=",
+        a.allocator
+    )?;
+    opt(out, a.allocator_resident)?;
+    out.write_str(" mimalloc_resident=")?;
+    opt(out, a.mimalloc_resident)?;
+    out.write_str(" pool_present=")?;
+    opt(out, a.pool_present)?;
+    out.write_str(" pool_present_free=")?;
+    opt(out, a.pool_present_free)?;
+    write!(
+        out,
+        " resident_source={} allocator_live=",
+        a.resident_source
+    )?;
+    opt(out, a.allocator_live)?;
+    write!(
+        out,
+        " live={} live_source={} accounts_heap={} not_resident_heap={} given_back={} retained=",
+        a.live_used, a.live_source, a.accounts_heap, a.not_resident_heap, a.given_back
+    )?;
+    match a.retained {
+        Some(n) => write!(out, "{n}")?,
+        None => out.write_str("na")?,
+    }
+    out.write_str(" method=resident_minus_live_plus_not_resident")
 }
 
 /// The allocator's resident bytes `maps` plus the pool's present ones while it is `on` (read only then); `None` when the
@@ -1201,11 +1391,10 @@ fn log_text(line: String) {
     // watchdog's thread elog hands the formatted line to `memlog` (written
     // by pg:memlog, never by this thread), so the pass never waits on the log.
     // unwind-ok: log-then-die
-    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = elog::elog(types_error::LOG, line.clone());
-    }))
-    .is_err()
-    {
+    })) {
+        elog::resume_if_exit_panic(payload);
         elog::write_stderr(&format!("LOG:  {line}\n"));
     }
 }
@@ -2461,7 +2650,10 @@ fn start_resident() {
         .spawn(pagegive::pinned(|| {
             // a memory thread: its lines (the residency report) never wait on the log either
             memlog::defer_here();
-            resident_loop();
+            // unwind-ok: log-then-die
+            if let Err(payload) = std::panic::catch_unwind(resident_loop) {
+                elog::abort_on_exit_panic(payload);
+            }
         }));
     if let Ok(h) = spawned {
         let _ = RESIDENT_THREAD.set(h.thread().clone());
@@ -2487,20 +2679,37 @@ fn resident_loop() {
         since_residency += ms;
         since_retained += ms;
         // unwind-ok: log-then-die
-        let _ = std::panic::catch_unwind(memledger::resident::refresh_hinted);
-        // unwind-ok: log-then-die
-        if !RESIDENCY_PASS.load(Ordering::Acquire).is_null()
-            && std::panic::catch_unwind(residency_period).is_ok_and(|p| since_residency >= p)
-        {
-            since_residency = 0;
+        if let Err(payload) = std::panic::catch_unwind(memledger::resident::refresh_hinted) {
+            elog::resume_if_exit_panic(payload);
+        }
+        if !RESIDENCY_PASS.load(Ordering::Acquire).is_null() {
             // unwind-ok: log-then-die
-            let _ = std::panic::catch_unwind(residency_pass);
-            RESIDENCY_AT.store(WATCH_MS.load(Ordering::Relaxed).max(1), Ordering::Relaxed);
-            RESIDENCY_PASSES.fetch_add(1, Ordering::Relaxed);
-            mcx::governor::note_residency_read();
+            let due = match std::panic::catch_unwind(residency_period) {
+                Ok(p) => since_residency >= p,
+                Err(payload) => {
+                    elog::resume_if_exit_panic(payload);
+                    false
+                }
+            };
+            if due {
+                since_residency = 0;
+                // unwind-ok: log-then-die
+                if let Err(payload) = std::panic::catch_unwind(residency_pass) {
+                    elog::resume_if_exit_panic(payload);
+                }
+                RESIDENCY_AT.store(WATCH_MS.load(Ordering::Relaxed).max(1), Ordering::Relaxed);
+                RESIDENCY_PASSES.fetch_add(1, Ordering::Relaxed);
+                mcx::governor::note_residency_read();
+            }
         }
         // unwind-ok: log-then-die
-        since_retained = std::panic::catch_unwind(|| retained_tick(since_retained)).unwrap_or(0);
+        since_retained = match std::panic::catch_unwind(|| retained_tick(since_retained)) {
+            Ok(v) => v,
+            Err(payload) => {
+                elog::resume_if_exit_panic(payload);
+                0
+            }
+        };
     }
 }
 
@@ -3428,79 +3637,115 @@ pub fn start(thread_init: impl FnOnce() + Send + 'static) {
             mcx::governor::set_dirty_probe(dirty_now);
             WATCHDOG_THREAD.with(|t| t.set(true));
             prefault();
-            let mut state = WatchState::default();
-            let mut high = HighWatch::default();
-            // D4290: the high watch's rate limit counts the loop's cadence (the watchdog reads no clock)
-            let mut clock_ms = 0u64;
-            let mut since_tick = 0i64;
-            let mut since_limit = BROKER_LIMIT_CADENCE_MS;
-            let mut broker_sec = 0u64;
-            let mut limit_due = false;
-            let mut since_decide = 0i64;
-            loop {
-                // C3: GOVERNOR_CADENCE_MS, or 10 ms under the projection rule while resident memory is past B / 2
-                // unwind-ok: log-then-die
-                let period = std::panic::catch_unwind(sample_period)
-                    .map_or(GOVERNOR_CADENCE_MS, |p| p as i64);
-                // the allocator's entry point (ALLOC-LADDER (c)): a take of mimalloc past the line ends the park at once
-                memledger::arena::park_ladder(period as u64);
-                let due = memledger::arena::take_ladder_due();
-                // `pgrust.memory_revoke` (PGC_SIGHUP) to the revoke registry: off asks nobody
-                mcx::revoke::set_enabled(guc_tables::backing::pgrust_memory_revoke());
-                // LEDGER2 step 4: `pgrust.memory_ledger_v2` (PGC_SIGHUP) to the cancel pick's rank
-                mcx::ledger2::set_on(guc_tables::backing::pgrust_memory_ledger_v2());
-                // unwind-ok: log-then-die
-                let _ = std::panic::catch_unwind(refresh_governor);
-                since_decide += period;
-                if due {
-                    since_decide = since_decide.max(GOVERNOR_CADENCE_MS);
-                }
-                if since_decide < GOVERNOR_CADENCE_MS {
-                    continue;
-                }
-                since_decide = 0;
-                // unwind-ok: log-then-die
-                let _ = std::panic::catch_unwind(decide_sample);
-                WATCH_MS.fetch_add(GOVERNOR_CADENCE_MS as u64, Ordering::Relaxed);
-                // LADDER-DESIGN 6a: a cache give-back's second purge, after the owners answered its collect ask
-                let _ = mcx::purge_after_ask();
-                // unwind-ok: log-then-die
-                let _ = std::panic::catch_unwind(pool_tick);
-                // D4812 part 2: the residency pass and the retained reading run on pg:memresident; here only their age
-                // unwind-ok: log-then-die
-                let _ = std::panic::catch_unwind(note_residency_age);
-                since_limit += GOVERNOR_CADENCE_MS;
-                if since_limit >= BROKER_LIMIT_CADENCE_MS || limit_due {
+            // unwind-ok: log-then-die
+            let watchdog = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut state = WatchState::default();
+                let mut high = HighWatch::default();
+                // D4290: the high watch's rate limit counts the loop's cadence (the watchdog reads no clock)
+                let mut clock_ms = 0u64;
+                let mut since_tick = 0i64;
+                let mut since_limit = BROKER_LIMIT_CADENCE_MS;
+                let mut broker_sec = 0u64;
+                let mut limit_due = false;
+                let mut since_decide = 0i64;
+                loop {
+                    // C3: GOVERNOR_CADENCE_MS, or 10 ms under the projection rule while resident memory is past B / 2
                     // unwind-ok: log-then-die
-                    limit_due = matches!(std::panic::catch_unwind(refresh_broker_limit), Ok(false));
-                }
-                if since_limit >= BROKER_LIMIT_CADENCE_MS {
-                    since_limit = 0;
-                    broker_sec += 1;
+                    let period = match std::panic::catch_unwind(sample_period) {
+                        Ok(p) => p as i64,
+                        Err(payload) => {
+                            elog::resume_if_exit_panic(payload);
+                            GOVERNOR_CADENCE_MS
+                        }
+                    };
+                    // the allocator's entry point (ALLOC-LADDER (c)): a take of mimalloc past the line ends the park at once
+                    memledger::arena::park_ladder(period as u64);
+                    let due = memledger::arena::take_ladder_due();
+                    // `pgrust.memory_revoke` (PGC_SIGHUP) to the revoke registry: off asks nobody
+                    mcx::revoke::set_enabled(guc_tables::backing::pgrust_memory_revoke());
+                    // LEDGER2 step 4: `pgrust.memory_ledger_v2` (PGC_SIGHUP) to the cancel pick's rank
+                    mcx::ledger2::set_on(guc_tables::backing::pgrust_memory_ledger_v2());
                     // unwind-ok: log-then-die
-                    let _ = std::panic::catch_unwind(|| broker_tick(broker_sec));
-                }
-                // cache_track's drain every governor sample (D4892: a fresh door's samples reach its tracker within 100 ms;
-                // the rate limit is still checked once a second, by the drain's own clock)
-                // unwind-ok: log-then-die
-                let _ = std::panic::catch_unwind(mempolicy::track::tick);
-                since_tick += GOVERNOR_CADENCE_MS;
-                clock_ms += GOVERNOR_CADENCE_MS as u64;
-                let ms = guc_tables::backing::pgrust_memory_watchdog_interval().clamp(100, 60_000);
-                if since_tick < ms as i64 && !state.store_due {
-                    continue;
-                }
-                since_tick = 0;
-                // The tick is written panic-free (no unwrap/index); the guard
-                // is defense in depth for unwinding builds.
-                // unwind-ok: log-then-die
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    tick(&mut state);
-                    // D4290: the kernel's throttling at a soft limit, whatever the watchdog's switch
-                    if let Some((msg, hint)) = high_tick(&mut high, &current_limit(), clock_ms) {
-                        warn_line(&msg, &hint, "high_tick");
+                    if let Err(payload) = std::panic::catch_unwind(refresh_governor) {
+                        elog::resume_if_exit_panic(payload);
                     }
-                }));
+                    since_decide += period;
+                    if due {
+                        since_decide = since_decide.max(GOVERNOR_CADENCE_MS);
+                    }
+                    if since_decide < GOVERNOR_CADENCE_MS {
+                        continue;
+                    }
+                    since_decide = 0;
+                    // unwind-ok: log-then-die
+                    if let Err(payload) = std::panic::catch_unwind(decide_sample) {
+                        elog::resume_if_exit_panic(payload);
+                    }
+                    WATCH_MS.fetch_add(GOVERNOR_CADENCE_MS as u64, Ordering::Relaxed);
+                    // LADDER-DESIGN 6a: a cache give-back's second purge, after the owners answered its collect ask
+                    let _ = mcx::purge_after_ask();
+                    // unwind-ok: log-then-die
+                    if let Err(payload) = std::panic::catch_unwind(pool_tick) {
+                        elog::resume_if_exit_panic(payload);
+                    }
+                    // D4812 part 2: the residency pass and the retained reading run on pg:memresident; here only their age
+                    // unwind-ok: log-then-die
+                    if let Err(payload) = std::panic::catch_unwind(note_residency_age) {
+                        elog::resume_if_exit_panic(payload);
+                    }
+                    since_limit += GOVERNOR_CADENCE_MS;
+                    if since_limit >= BROKER_LIMIT_CADENCE_MS || limit_due {
+                        // unwind-ok: log-then-die
+                        limit_due = match std::panic::catch_unwind(refresh_broker_limit) {
+                            Ok(v) => v,
+                            Err(payload) => {
+                                elog::resume_if_exit_panic(payload);
+                                false
+                            }
+                        };
+                    }
+                    if since_limit >= BROKER_LIMIT_CADENCE_MS {
+                        since_limit = 0;
+                        broker_sec += 1;
+                        // unwind-ok: log-then-die
+                        if let Err(payload) = std::panic::catch_unwind(|| broker_tick(broker_sec)) {
+                            elog::resume_if_exit_panic(payload);
+                        }
+                    }
+                    // cache_track's drain every governor sample (D4892: a fresh door's samples reach its tracker within 100 ms;
+                    // the rate limit is still checked once a second, by the drain's own clock)
+                    // unwind-ok: log-then-die
+                    if let Err(payload) = std::panic::catch_unwind(mempolicy::track::tick) {
+                        elog::resume_if_exit_panic(payload);
+                    }
+                    since_tick += GOVERNOR_CADENCE_MS;
+                    clock_ms += GOVERNOR_CADENCE_MS as u64;
+                    let ms =
+                        guc_tables::backing::pgrust_memory_watchdog_interval().clamp(100, 60_000);
+                    if since_tick < ms as i64 && !state.store_due {
+                        continue;
+                    }
+                    since_tick = 0;
+                    // The tick is written panic-free (no unwrap/index); the guard
+                    // is defense in depth for unwinding builds.
+                    // unwind-ok: log-then-die
+                    if let Err(payload) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            tick(&mut state);
+                            // D4290: the kernel's throttling at a soft limit, whatever the watchdog's switch
+                            if let Some((msg, hint)) =
+                                high_tick(&mut high, &current_limit(), clock_ms)
+                            {
+                                warn_line(&msg, &hint, "high_tick");
+                            }
+                        }))
+                    {
+                        elog::resume_if_exit_panic(payload);
+                    }
+                }
+            }));
+            if let Err(payload) = watchdog {
+                elog::abort_on_exit_panic(payload);
             }
         }));
 }
@@ -5190,6 +5435,58 @@ mod tests {
             None => assert_eq!(s, None),
         }
         assert_eq!(super::take_allocator_resident_split(), None, "taken once");
+    }
+
+    /// W237: the allocator-retained memctx line renders every term (or `na`) and names its accounting method.
+    #[test]
+    fn allocator_retained_memctx_line_is_bounded_and_explicit() {
+        let a = super::AllocatorAccounting {
+            allocator: "hearth",
+            allocator_resident: Some(200 << 20),
+            mimalloc_resident: Some(4 << 20),
+            pool_present: Some(196 << 20),
+            pool_present_free: Some(120 << 20),
+            allocator_live: None,
+            accounts_heap: 70 << 20,
+            not_resident_heap: 3 << 20,
+            given_back: 1 << 20,
+            live_used: 70 << 20,
+            live_source: "accounts_door1",
+            resident_source: "hearth_pool_present",
+            retained: Some(133 << 20),
+        };
+        let mut out = String::new();
+        assert!(super::write_memctx_allocator_retained(&mut out, &a).is_ok());
+        assert_eq!(
+            out,
+            "allocator_retained allocator=hearth resident=209715200 mimalloc_resident=4194304 pool_present=205520896 pool_present_free=125829120 resident_source=hearth_pool_present allocator_live=na live=73400320 live_source=accounts_door1 accounts_heap=73400320 not_resident_heap=3145728 given_back=1048576 retained=139460608 method=resident_minus_live_plus_not_resident"
+        );
+        let empty = super::AllocatorAccounting {
+            allocator: "mimalloc",
+            live_source: "accounts_door1",
+            ..super::AllocatorAccounting::default()
+        };
+        let mut out = String::new();
+        assert!(super::write_memctx_allocator_retained(&mut out, &empty).is_ok());
+        assert!(out.starts_with("allocator_retained allocator=mimalloc resident=na "));
+        assert!(out.contains(" retained=na method=resident_minus_live_plus_not_resident"));
+        assert_eq!(out.lines().count(), 1);
+    }
+
+    /// W237: with no probes installed the accounting still reports the allocator and no fake retained bytes.
+    #[test]
+    fn allocator_accounting_is_honest_without_probes() {
+        let a = super::allocator_accounting();
+        assert!(matches!(a.allocator, "hearth" | "mimalloc"));
+        assert!(matches!(
+            a.live_source,
+            "allocator_count" | "accounts_door1"
+        ));
+        assert_eq!(a.retained.is_some(), a.allocator_resident.is_some());
+        if let Some(r) = a.retained {
+            let resident = a.allocator_resident.unwrap_or(0) as u64;
+            assert!(r <= resident.saturating_add(a.not_resident_heap));
+        }
     }
 
     /// pagepool P2: the pool's present bytes join the allocator's resident ones only while the pool is on, and an

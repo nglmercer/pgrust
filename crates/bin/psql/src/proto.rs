@@ -22,12 +22,44 @@ const MAX_MESSAGE_LEN: i32 = 0x3FFF_FFFF;
 
 // ---------------------------------------------------------------- transport
 
+/// TLS session details reported by \conninfo (PQsslAttribute equivalents).
+pub struct SslInfo {
+    pub library: &'static str,
+    pub protocol: String,
+    pub key_bits: String,
+    pub cipher: String,
+    pub compression: bool,
+    pub alpn: Option<String>,
+}
+
 /// Blocking byte transport carrying the wire protocol. Implementations:
 /// [`TcpTransport`], [`UnixTransport`] (native), [`FdTransport`] (raw fd
 /// pair; the wasm arm where the host cross-connects psql to the server).
 pub trait Transport {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize>;
     fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()>;
+    /// Whether this transport is an established TLS session.
+    fn ssl_in_use(&self) -> bool {
+        false
+    }
+    /// (server requested a client certificate during the TLS handshake,
+    /// a client certificate was actually sent) for sslcertmode=require.
+    fn cert_state(&self) -> (bool, bool) {
+        (false, false)
+    }
+    /// tls-server-end-point channel binding data (SHA-256 of the server
+    /// certificate, RFC 5929).
+    fn peer_cert_hash(&self) -> Result<Vec<u8>, String> {
+        Err("channel binding not supported by this build".into())
+    }
+    /// TLS detail attributes for \conninfo (None when not using TLS).
+    fn ssl_info(&self) -> Option<SslInfo> {
+        None
+    }
+    /// Set read/write timeouts while the connection is being established.
+    fn set_timeouts(&mut self, _timeout: Option<std::time::Duration>) {}
+    /// Clear connect-time read/write timeouts once the session is ready.
+    fn clear_timeouts(&mut self) {}
 }
 
 pub struct TcpTransport(pub std::net::TcpStream);
@@ -38,6 +70,14 @@ impl Transport for TcpTransport {
     }
     fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
         self.0.write_all(buf)
+    }
+    fn set_timeouts(&mut self, timeout: Option<std::time::Duration>) {
+        let _ = self.0.set_read_timeout(timeout);
+        let _ = self.0.set_write_timeout(timeout);
+    }
+    fn clear_timeouts(&mut self) {
+        let _ = self.0.set_read_timeout(None);
+        let _ = self.0.set_write_timeout(None);
     }
 }
 
@@ -51,6 +91,14 @@ impl Transport for UnixTransport {
     }
     fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
         self.0.write_all(buf)
+    }
+    fn set_timeouts(&mut self, timeout: Option<std::time::Duration>) {
+        let _ = self.0.set_read_timeout(timeout);
+        let _ = self.0.set_write_timeout(timeout);
+    }
+    fn clear_timeouts(&mut self) {
+        let _ = self.0.set_read_timeout(None);
+        let _ = self.0.set_write_timeout(None);
     }
 }
 
@@ -135,7 +183,7 @@ pub(crate) fn cstr_at(b: &[u8], pos: usize) -> (String, usize) {
 // --------------------------------------------------------------- error diag
 
 /// ErrorResponse / NoticeResponse fields (the PG_DIAG_* surface).
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Debug)]
 pub struct ErrorFields {
     pub severity: String,
     pub sqlstate: String,
@@ -146,6 +194,14 @@ pub struct ErrorFields {
     pub internal_position: String,
     pub internal_query: String,
     pub context: String,
+    pub schema_name: String,
+    pub table_name: String,
+    pub column_name: String,
+    pub datatype_name: String,
+    pub constraint_name: String,
+    pub source_file: String,
+    pub source_line: String,
+    pub source_function: String,
 }
 
 pub(crate) fn parse_diag(body: &[u8]) -> ErrorFields {
@@ -167,6 +223,14 @@ pub(crate) fn parse_diag(body: &[u8]) -> ErrorFields {
             b'p' => f.internal_position = val,
             b'q' => f.internal_query = val,
             b'W' => f.context = val,
+            b's' => f.schema_name = val,
+            b't' => f.table_name = val,
+            b'c' => f.column_name = val,
+            b'd' => f.datatype_name = val,
+            b'n' => f.constraint_name = val,
+            b'F' => f.source_file = val,
+            b'L' => f.source_line = val,
+            b'R' => f.source_function = val,
             _ => {}
         }
         i = next;
@@ -176,7 +240,7 @@ pub(crate) fn parse_diag(body: &[u8]) -> ErrorFields {
 
 // ------------------------------------------------------------------ results
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Field {
     pub name: String,
     pub type_oid: u32,
@@ -192,8 +256,13 @@ pub enum ExecStatus {
     CopyOut,
     Empty,
     Error,
+    /// PGRES_PIPELINE_SYNC: result of a Sync message in pipeline mode.
+    PipelineSync,
+    /// PGRES_PIPELINE_ABORTED: a queued command skipped after a pipeline error.
+    PipelineAborted,
 }
 
+#[derive(Debug)]
 pub struct QueryResult {
     pub status: ExecStatus,
     pub fields: Vec<Field>,
@@ -203,6 +272,10 @@ pub struct QueryResult {
     pub diag: Option<ErrorFields>,
     /// Connection-level error text when diag is absent.
     pub conn_err: String,
+    /// Extended-protocol Parse/Close completions produce PGRES_COMMAND_OK
+    /// with an empty command tag; psql still prints the status line unless
+    /// quiet (PrintQueryStatus).
+    pub force_status: bool,
 }
 
 impl QueryResult {
@@ -214,6 +287,7 @@ impl QueryResult {
             cmd_tag: String::new(),
             diag: None,
             conn_err: String::new(),
+            force_status: false,
         }
     }
 
@@ -233,6 +307,32 @@ pub struct Notify {
 
 // --------------------------------------------------------------- connection
 
+/// PQpipelineStatus: libpq's client-side pipeline state.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PipelineStatus {
+    Off,
+    On,
+    Aborted,
+}
+
+/// The kind of a queued/sent extended-protocol request, used to know which
+/// server message completes its PGresult.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ExtKind {
+    Query,
+    Prepare,
+    Close,
+    Sync,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PipeState {
+    Idle,
+    Busy,
+    Ready,
+    PipelineIdle,
+}
+
 pub struct Conn {
     t: Box<dyn Transport>,
     inbuf: Vec<u8>,
@@ -248,10 +348,30 @@ pub struct Conn {
     pub notice_hook: Box<dyn FnMut(&ErrorFields)>,
     /// PQconnectionUsedPassword.
     pub used_password: bool,
+    /// True once the server sent a password/MD5/SASL auth request
+    /// (libpq password_needed); used to decide whether psql should prompt.
+    pub password_requested: bool,
+    /// Active host/port for \conninfo / \c display (set by do_connect).
+    pub conn_host: String,
+    pub conn_hostaddr: String,
+    pub conn_port: String,
     /// True once a query is sent and ReadyForQuery not yet consumed.
     busy: bool,
     /// Inside a COPY (either direction).
     in_copy: bool,
+    /// Non-pipeline active extended-command kind (None: simple query / idle).
+    active_kind: Option<ExtKind>,
+    /// PQpipelineStatus.
+    pub pipeline: PipelineStatus,
+    /// Commands/syncs queued in pipeline mode, in send order (libpq cmd_queue).
+    pipeline_queue: VecDeque<ExtKind>,
+    /// libpq asyncStatus emulation for pipeline result retrieval.
+    pipe_state: PipeState,
+    pending_result: Option<QueryResult>,
+    /// Accumulated libpq connection-level errors for synchronous calls made
+    /// inside pipeline mode (psql prints PQerrorMessage, which accumulates
+    /// until the queue drains).
+    sync_exec_err: String,
 }
 
 pub enum CopyMsg {
@@ -274,13 +394,47 @@ impl Conn {
             notifies: VecDeque::new(),
             notice_hook: Box::new(|_| {}),
             used_password: false,
+            password_requested: false,
+            conn_host: String::new(),
+            conn_hostaddr: String::new(),
+            conn_port: String::new(),
             busy: false,
             in_copy: false,
+            active_kind: None,
+            pipeline: PipelineStatus::Off,
+            pipeline_queue: VecDeque::new(),
+            pipe_state: PipeState::Idle,
+            pending_result: None,
+            sync_exec_err: String::new(),
         }
     }
 
     pub fn is_dead(&self) -> bool {
         self.dead
+    }
+
+    pub fn ssl_in_use(&self) -> bool {
+        self.t.ssl_in_use()
+    }
+
+    pub(crate) fn ssl_cert_state(&self) -> (bool, bool) {
+        self.t.cert_state()
+    }
+
+    pub(crate) fn peer_certificate_hash(&self) -> Result<Vec<u8>, String> {
+        self.t.peer_cert_hash()
+    }
+
+    pub fn ssl_info(&self) -> Option<SslInfo> {
+        self.t.ssl_info()
+    }
+
+    pub fn set_timeouts(&mut self, timeout: Option<std::time::Duration>) {
+        self.t.set_timeouts(timeout);
+    }
+
+    pub fn clear_timeouts(&mut self) {
+        self.t.clear_timeouts();
     }
 
     pub fn parameter_status(&self, name: &str) -> Option<&str> {
@@ -431,11 +585,12 @@ impl Conn {
 
     /// Send StartupMessage. `params` = (user, database, application_name,
     /// client_encoding, ...).
-    pub fn startup(
+    pub(crate) fn startup(
         &mut self,
         params: &[(&str, &str)],
         user: &str,
         password: Option<&str>,
+        policy: &crate::auth::AuthPolicy,
     ) -> Result<(), String> {
         let mut body = Vec::new();
         body.extend_from_slice(&PG_PROTOCOL_3_0.to_be_bytes());
@@ -450,7 +605,7 @@ impl Conn {
         pkt.extend_from_slice(&((body.len() as u32 + 4).to_be_bytes()));
         pkt.extend_from_slice(&body);
         self.send_all(&pkt)?;
-        crate::auth::handshake(self, user, password)
+        crate::auth::handshake(self, user, password, policy)
     }
 
     // -------------------------------------------------------- simple query
@@ -460,6 +615,7 @@ impl Conn {
         body.push(0);
         self.send_all(&msg(b'Q', &body))?;
         self.busy = true;
+        self.active_kind = Some(ExtKind::Query);
         Ok(())
     }
 
@@ -476,6 +632,23 @@ impl Conn {
         loop {
             let (t, body) = self.read_message()?;
             match t {
+                b'1' => {
+                    // ParseComplete: completes PQsendPrepare's result.
+                    if self.active_kind == Some(ExtKind::Prepare) {
+                        let mut r = QueryResult::status_only(ExecStatus::CommandOk);
+                        r.force_status = true;
+                        return Ok(Some(r));
+                    }
+                }
+                b'3' => {
+                    // CloseComplete: completes PQsendClose's result.
+                    if self.active_kind == Some(ExtKind::Close) {
+                        let mut r = QueryResult::status_only(ExecStatus::CommandOk);
+                        r.force_status = true;
+                        return Ok(Some(r));
+                    }
+                }
+                b'2' | b'n' | b't' => {}
                 b'T' => {
                     fields = match parse_row_description(&body) {
                         Ok(f) => f,
@@ -519,6 +692,7 @@ impl Conn {
                         cmd_tag: tag,
                         diag: None,
                         conn_err: String::new(),
+                        force_status: false,
                     }));
                 }
                 b'I' => return Ok(Some(QueryResult::status_only(ExecStatus::Empty))),
@@ -543,12 +717,12 @@ impl Conn {
                 }
                 b'd' => {} // stray CopyData outside copy driving: ignore
                 b'c' => {}
-                b'1' | b'2' | b'3' | b'n' | b't' => {}
                 b'S' | b'N' | b'A' | b'K' => self.note_async(t, &body),
                 b'Z' => {
                     self.txn_status = body.first().copied().unwrap_or(b'I');
                     self.busy = false;
                     self.in_copy = false;
+                    self.active_kind = None;
                     return Ok(None);
                 }
                 other => {
@@ -609,21 +783,441 @@ impl Conn {
 
     // ------------------------------------------------------ extended query
 
+    /// PQprepare + PQdescribePrepared for `\gdesc`: send Parse("") + Sync,
+    /// then Describe('S') + Sync and collect the RowDescription fields.
+    /// Errors are returned as an Error-status QueryResult carrying the
+    /// server diagnostic (the caller formats it like PQerrorMessage).
+    pub fn prepare_and_describe(&mut self, query: &str) -> Result<Vec<Field>, QueryResult> {
+        if self.pipeline != PipelineStatus::Off {
+            return Err(QueryResult::conn_error(
+                "synchronous command execution functions are not allowed in pipeline mode".into(),
+            ));
+        }
+        let mut pkt = msg(b'P', &parse_body("", query, 0));
+        pkt.extend_from_slice(&msg(b'S', &[]));
+        if let Err(e) = self.send_all(&pkt) {
+            return Err(QueryResult::conn_error(e));
+        }
+        self.busy = true;
+        let mut err_diag: Option<ErrorFields> = None;
+        loop {
+            match self.read_message() {
+                Ok((b'Z', body)) => {
+                    self.txn_status = body.first().copied().unwrap_or(b'I');
+                    self.busy = false;
+                    self.in_copy = false;
+                    break;
+                }
+                Ok((b'E', body)) => {
+                    if err_diag.is_none() {
+                        err_diag = Some(parse_diag(&body));
+                    }
+                }
+                Ok((t, body)) => match t {
+                    b'S' | b'N' | b'A' | b'K' => self.note_async(t, &body),
+                    _ => {}
+                },
+                Err(e) => {
+                    self.dead = true;
+                    return Err(QueryResult::conn_error(e));
+                }
+            }
+        }
+        if let Some(diag) = err_diag {
+            let mut r = QueryResult::status_only(ExecStatus::Error);
+            r.diag = Some(diag);
+            return Err(r);
+        }
+
+        let mut pkt = msg(b'D', b"S\0");
+        pkt.extend_from_slice(&msg(b'S', &[]));
+        if let Err(e) = self.send_all(&pkt) {
+            return Err(QueryResult::conn_error(e));
+        }
+        self.busy = true;
+        let mut fields: Vec<Field> = Vec::new();
+        let mut err_diag: Option<ErrorFields> = None;
+        loop {
+            match self.read_message() {
+                Ok((b'Z', body)) => {
+                    self.txn_status = body.first().copied().unwrap_or(b'I');
+                    self.busy = false;
+                    self.in_copy = false;
+                    break;
+                }
+                Ok((b'T', body)) => match parse_row_description(&body) {
+                    Ok(f) => fields = f,
+                    Err(e) => {
+                        self.dead = true;
+                        return Err(QueryResult::conn_error(e));
+                    }
+                },
+                Ok((b'n', _)) => fields.clear(),
+                Ok((b'E', body)) => {
+                    if err_diag.is_none() {
+                        err_diag = Some(parse_diag(&body));
+                    }
+                }
+                Ok((t, body)) => match t {
+                    b'S' | b'N' | b'A' | b'K' => self.note_async(t, &body),
+                    _ => {}
+                },
+                Err(e) => {
+                    self.dead = true;
+                    return Err(QueryResult::conn_error(e));
+                }
+            }
+        }
+        if let Some(diag) = err_diag {
+            let mut r = QueryResult::status_only(ExecStatus::Error);
+            r.diag = Some(diag);
+            return Err(r);
+        }
+        Ok(fields)
+    }
+
     /// PQsendQueryParams shape: Parse("") + Bind + Describe(portal) +
-    /// Execute + Sync. Text params and text results.
+    /// Execute (+ Sync unless in pipeline mode). Text params/results.
     pub fn send_query_params(
         &mut self,
         query: &str,
         params: &[Option<&str>],
     ) -> Result<(), String> {
-        let mut pkt = msg(b'P', &parse_body("", query, params.len()));
+        let mut pkt = msg(b'P', &parse_body("", query, 0));
         pkt.extend_from_slice(&msg(b'B', &bind_body("", "", params)));
         pkt.extend_from_slice(&msg(b'D', b"P\0"));
         pkt.extend_from_slice(&msg(b'E', &execute_body("", 0)));
-        pkt.extend_from_slice(&msg(b'S', &[]));
-        self.send_all(&pkt)?;
-        self.busy = true;
+        self.finish_extended_send(pkt, ExtKind::Query)
+    }
+
+    /// PQsendQueryPrepared: Bind + Describe(portal) + Execute (+ Sync unless
+    /// in pipeline mode), reusing an existing prepared statement.
+    pub fn send_query_prepared(
+        &mut self,
+        stmt_name: &str,
+        params: &[Option<&str>],
+    ) -> Result<(), String> {
+        let mut pkt = msg(b'B', &bind_body("", stmt_name, params));
+        pkt.extend_from_slice(&msg(b'D', b"P\0"));
+        pkt.extend_from_slice(&msg(b'E', &execute_body("", 0)));
+        self.finish_extended_send(pkt, ExtKind::Query)
+    }
+
+    /// PQsendPrepare: Parse(+Sync unless pipeline).
+    pub fn send_prepare(&mut self, stmt_name: &str, query: &str) -> Result<(), String> {
+        let pkt = msg(b'P', &parse_body(stmt_name, query, 0));
+        self.finish_extended_send(pkt, ExtKind::Prepare)
+    }
+
+    /// PQsendClosePrepared: Close('S', stmt)(+Sync unless pipeline).
+    pub fn send_close_prepared(&mut self, stmt_name: &str) -> Result<(), String> {
+        let mut body = vec![b'S'];
+        body.extend_from_slice(stmt_name.as_bytes());
+        body.push(0);
+        let pkt = msg(b'C', &body);
+        self.finish_extended_send(pkt, ExtKind::Close)
+    }
+
+    fn finish_extended_send(&mut self, mut pkt: Vec<u8>, kind: ExtKind) -> Result<(), String> {
+        if self.pipeline != PipelineStatus::Off {
+            let was_empty = self.pipeline_queue.is_empty();
+            if was_empty {
+                self.sync_exec_err.clear();
+            }
+            self.send_all(&pkt)?;
+            self.pipeline_queue.push_back(kind);
+            if self.pipeline == PipelineStatus::Aborted {
+                if matches!(self.pipe_state, PipeState::Idle | PipeState::PipelineIdle) {
+                    self.pipe_process_queue();
+                }
+            } else if self.pipe_state == PipeState::Idle {
+                self.pipe_state = PipeState::Busy;
+            }
+            Ok(())
+        } else {
+            pkt.extend_from_slice(&msg(b'S', &[]));
+            self.send_all(&pkt)?;
+            self.busy = true;
+            self.active_kind = Some(kind);
+            Ok(())
+        }
+    }
+
+    /// PQenterPipelineMode: enters pipeline mode, sending nothing.
+    pub fn enter_pipeline(&mut self) -> Result<(), String> {
+        if self.dead {
+            return Err("no connection to the server".into());
+        }
+        if self.pipeline == PipelineStatus::Off {
+            self.pipeline = PipelineStatus::On;
+            self.pipe_state = PipeState::Idle;
+        }
         Ok(())
+    }
+
+    /// PQpipelineSync / PQsendPipelineSync: send a Sync in pipeline mode.
+    pub fn send_pipeline_sync(&mut self) -> Result<(), String> {
+        if self.pipeline == PipelineStatus::Off {
+            return Err("cannot send pipeline when not in pipeline mode".into());
+        }
+        self.send_all(&msg(b'S', &[]))?;
+        self.pipeline_queue.push_back(ExtKind::Sync);
+        if self.pipeline == PipelineStatus::Aborted {
+            if matches!(self.pipe_state, PipeState::Idle | PipeState::PipelineIdle) {
+                self.pipe_process_queue();
+            }
+        } else if self.pipe_state == PipeState::Idle {
+            self.pipe_state = PipeState::Busy;
+        }
+        Ok(())
+    }
+
+    /// PQexitPipelineMode: client-side exit once all results are consumed.
+    pub fn exit_pipeline(&mut self) {
+        self.pipeline = PipelineStatus::Off;
+    }
+
+    /// PQsendFlushRequest: send the Flush ('H') protocol message.
+    pub fn send_flush_request(&mut self) -> Result<(), String> {
+        self.send_all(&msg(b'H', &[]))
+    }
+
+    /// PQflush: this transport writes directly, so just verify liveness.
+    pub fn flush_wire(&mut self) -> Result<(), String> {
+        if self.dead {
+            return Err("no connection to the server".into());
+        }
+        Ok(())
+    }
+
+    /// Whether the libpq command queue is empty (used for the synchronous
+    /// call error accumulation rule in pipeline mode).
+    pub fn queue_is_empty(&self) -> bool {
+        self.pipeline_queue.is_empty()
+    }
+
+    /// PQerrorMessage for the connection-level error buffer tracked by this
+    /// port (synchronous-entry-point errors in pipeline mode).
+    pub fn error_message(&self) -> &str {
+        &self.sync_exec_err
+    }
+
+    /// PQprepare/PQexec-style synchronous call attempted in pipeline mode:
+    /// libpq records the error in the connection error buffer (which is only
+    /// cleared when the command queue was empty). Returns the accumulated
+    /// buffer, newline-terminated like PQerrorMessage.
+    pub fn sync_exec_error(&mut self) -> String {
+        if self.pipeline_queue.is_empty() {
+            self.sync_exec_err.clear();
+        }
+        self.sync_exec_err
+            .push_str("synchronous command execution functions are not allowed in pipeline mode\n");
+        self.sync_exec_err.clone()
+    }
+
+    fn pipe_process_queue(&mut self) {
+        if self.pipe_state == PipeState::Idle && self.pipeline_queue.is_empty() {
+            return;
+        }
+        if self.pipe_state == PipeState::Idle {
+            self.pipe_state = PipeState::PipelineIdle;
+        }
+        if self.pipe_state != PipeState::PipelineIdle {
+            return;
+        }
+        if self.pipeline_queue.is_empty() {
+            self.pipe_state = PipeState::Idle;
+            return;
+        }
+        // pqPipelineProcessQueue clears the connection error state when it
+        // starts the next queued command.
+        self.sync_exec_err.clear();
+        let kind = *self.pipeline_queue.front().unwrap();
+        if self.pipeline == PipelineStatus::Aborted && kind != ExtKind::Sync {
+            self.pending_result = Some(QueryResult::status_only(ExecStatus::PipelineAborted));
+            self.pipe_state = PipeState::Ready;
+        } else {
+            self.pipe_state = PipeState::Busy;
+        }
+    }
+
+    /// PQgetResult semantics for pipeline mode: returns one result per
+    /// command, a PGRES_PIPELINE_SYNC result after each Sync, and a
+    /// terminating None between commands (but not after a sync result).
+    pub fn pipeline_get_result(&mut self) -> Result<Option<QueryResult>, String> {
+        loop {
+            match self.pipe_state {
+                PipeState::Idle => {
+                    if self.pipeline_queue.is_empty() {
+                        return Ok(None);
+                    }
+                    self.pipe_state = PipeState::Busy;
+                }
+                PipeState::PipelineIdle => {
+                    self.pipe_process_queue();
+                    return Ok(None);
+                }
+                PipeState::Ready => {
+                    let res = self
+                        .pending_result
+                        .take()
+                        .unwrap_or_else(|| QueryResult::status_only(ExecStatus::Empty));
+                    let kind = self
+                        .pipeline_queue
+                        .front()
+                        .copied()
+                        .unwrap_or(ExtKind::Query);
+                    if res.status == ExecStatus::PipelineSync {
+                        self.pipeline_queue.pop_front();
+                        self.pipeline = PipelineStatus::On;
+                    } else if kind != ExtKind::Sync {
+                        // pqCommandQueueAdvance pops completed commands when
+                        // their result is handed to the caller. The Sync queue
+                        // entry is only advanced by its own sync result.
+                        self.pipeline_queue.pop_front();
+                    }
+                    self.pipe_state = PipeState::PipelineIdle;
+                    if res.status == ExecStatus::PipelineSync {
+                        self.pipe_process_queue();
+                    }
+                    return Ok(Some(res));
+                }
+                PipeState::Busy => {
+                    let Some(kind) = self.pipeline_queue.front().copied() else {
+                        self.pipe_state = PipeState::Idle;
+                        return Ok(None);
+                    };
+                    let res = if kind == ExtKind::Sync {
+                        self.read_pipeline_sync()?
+                    } else {
+                        self.read_ext_result(kind, true)?
+                    };
+                    self.pending_result = Some(res);
+                    self.pipe_state = PipeState::Ready;
+                }
+            }
+        }
+    }
+
+    fn read_pipeline_sync(&mut self) -> Result<QueryResult, String> {
+        loop {
+            let (t, body) = self.read_message()?;
+            match t {
+                b'Z' => {
+                    self.txn_status = body.first().copied().unwrap_or(b'I');
+                    self.pipeline = PipelineStatus::On;
+                    return Ok(QueryResult::status_only(ExecStatus::PipelineSync));
+                }
+                b'E' => {
+                    let diag = parse_diag(&body);
+                    if self.pipeline != PipelineStatus::Off {
+                        self.pipeline = PipelineStatus::Aborted;
+                    }
+                    let mut r = QueryResult::status_only(ExecStatus::Error);
+                    r.diag = Some(diag);
+                    return Ok(r);
+                }
+                b'S' | b'N' | b'A' | b'K' => self.note_async(t, &body),
+                _ => {}
+            }
+        }
+    }
+
+    /// Read the server response for one extended-protocol command, stopping
+    /// at the message that completes its PGresult. In pipeline mode an
+    /// ErrorResponse aborts the pipeline; a copied result keeps the stream in
+    /// COPY mode for the caller to drain.
+    fn read_ext_result(&mut self, kind: ExtKind, in_pipeline: bool) -> Result<QueryResult, String> {
+        let mut fields: Vec<Field> = Vec::new();
+        let mut rows: Vec<Vec<Option<Vec<u8>>>> = Vec::new();
+        let mut got_desc = false;
+        loop {
+            let (t, body) = self.read_message()?;
+            match t {
+                b'1' => {
+                    if kind == ExtKind::Prepare {
+                        let mut r = QueryResult::status_only(ExecStatus::CommandOk);
+                        r.force_status = true;
+                        return Ok(r);
+                    }
+                }
+                b'3' => {
+                    if kind == ExtKind::Close {
+                        let mut r = QueryResult::status_only(ExecStatus::CommandOk);
+                        r.force_status = true;
+                        return Ok(r);
+                    }
+                }
+                b'2' | b'n' | b't' => {}
+                b'T' => {
+                    fields = match parse_row_description(&body) {
+                        Ok(f) => f,
+                        Err(e) => return Err(self.proto_error(e)),
+                    };
+                    got_desc = true;
+                    rows.clear();
+                }
+                b'D' => match parse_data_row(&body) {
+                    Ok(r) => {
+                        if r.len() != fields.len() {
+                            return Err(self.proto_error(
+                                "unexpected field count in \"D\" message".to_string(),
+                            ));
+                        }
+                        rows.push(r);
+                    }
+                    Err(e) => return Err(self.proto_error(e)),
+                },
+                b'C' | b's' => {
+                    let tag = if t == b'C' {
+                        cstr_at(&body, 0).0
+                    } else {
+                        String::new()
+                    };
+                    let status = if got_desc {
+                        ExecStatus::TuplesOk
+                    } else {
+                        ExecStatus::CommandOk
+                    };
+                    return Ok(QueryResult {
+                        status,
+                        fields,
+                        rows,
+                        cmd_tag: tag,
+                        diag: None,
+                        conn_err: String::new(),
+                        force_status: false,
+                    });
+                }
+                b'I' => return Ok(QueryResult::status_only(ExecStatus::Empty)),
+                b'E' => {
+                    let diag = parse_diag(&body);
+                    if in_pipeline && self.pipeline != PipelineStatus::Off {
+                        self.pipeline = PipelineStatus::Aborted;
+                    }
+                    let mut r = QueryResult::status_only(ExecStatus::Error);
+                    r.diag = Some(diag);
+                    return Ok(r);
+                }
+                b'G' => {
+                    self.in_copy = true;
+                    return Ok(QueryResult::status_only(ExecStatus::CopyIn));
+                }
+                b'H' | b'W' => {
+                    self.in_copy = true;
+                    return Ok(QueryResult::status_only(ExecStatus::CopyOut));
+                }
+                b'S' | b'N' | b'A' | b'K' => self.note_async(t, &body),
+                b'Z' => {
+                    // Unexpected ReadyForQuery without a queued Sync: treat as
+                    // end of stream.
+                    self.txn_status = body.first().copied().unwrap_or(b'I');
+                    self.busy = false;
+                    return Ok(QueryResult::status_only(ExecStatus::Empty));
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Drain everything through ReadyForQuery (error-path cleanup).
@@ -637,6 +1231,7 @@ impl Conn {
                     self.txn_status = body.first().copied().unwrap_or(b'I');
                     self.busy = false;
                     self.in_copy = false;
+                    self.active_kind = None;
                     return;
                 }
                 Ok((t, body)) => self.note_async(t, &body),
@@ -809,6 +1404,95 @@ mod tests {
     /// Wire message: type byte + self-inclusive length + body.
     fn wire(t: u8, body: &[u8]) -> Vec<u8> {
         msg(t, body)
+    }
+
+    /// In-memory transport that serves canned server bytes and forwards every
+    /// client write to an mpsc channel so tests can assert exact packets.
+    struct RecordTransport {
+        data: Vec<u8>,
+        pos: usize,
+        sent: Option<std::sync::mpsc::Sender<Vec<u8>>>,
+    }
+
+    impl Transport for RecordTransport {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = (self.data.len() - self.pos).min(buf.len());
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+        fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+            if let Some(tx) = &self.sent {
+                let _ = tx.send(buf.to_vec());
+            }
+            Ok(())
+        }
+    }
+
+    fn conn_recording(stream: Vec<u8>) -> (Conn, std::sync::mpsc::Receiver<Vec<u8>>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let c = Conn::new(Box::new(RecordTransport {
+            data: stream,
+            pos: 0,
+            sent: Some(tx),
+        }));
+        (c, rx)
+    }
+
+    fn sent(rx: &std::sync::mpsc::Receiver<Vec<u8>>) -> Vec<u8> {
+        rx.try_iter().flatten().collect()
+    }
+
+    /// Expected Parse packet for a query with zero declared param types.
+    fn expect_parse(name: &str, query: &str) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(name.as_bytes());
+        body.push(0);
+        body.extend_from_slice(query.as_bytes());
+        body.push(0);
+        body.extend_from_slice(&0u16.to_be_bytes());
+        msg(b'P', &body)
+    }
+
+    fn expect_bind(portal: &str, stmt: &str, params: &[Option<&str>]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(portal.as_bytes());
+        body.push(0);
+        body.extend_from_slice(stmt.as_bytes());
+        body.push(0);
+        body.extend_from_slice(&0u16.to_be_bytes());
+        body.extend_from_slice(&(params.len() as u16).to_be_bytes());
+        for p in params {
+            match p {
+                None => body.extend_from_slice(&(-1i32).to_be_bytes()),
+                Some(v) => {
+                    body.extend_from_slice(&(v.len() as u32).to_be_bytes());
+                    body.extend_from_slice(v.as_bytes());
+                }
+            }
+        }
+        body.extend_from_slice(&1u16.to_be_bytes());
+        body.extend_from_slice(&0u16.to_be_bytes());
+        msg(b'B', &body)
+    }
+
+    fn expect_describe_portal() -> Vec<u8> {
+        msg(b'D', b"P\0")
+    }
+
+    fn expect_execute() -> Vec<u8> {
+        msg(b'E', b"\0\0\0\0\0")
+    }
+
+    fn sync_msg() -> Vec<u8> {
+        msg(b'S', &[])
+    }
+
+    fn close_stmt(name: &str) -> Vec<u8> {
+        let mut body = b"S".to_vec();
+        body.extend_from_slice(name.as_bytes());
+        body.push(0);
+        msg(b'C', &body)
     }
 
     // -------------------------------------------------- parse_data_row unit
@@ -1081,5 +1765,246 @@ mod tests {
         let f = parse_diag(b"Mboom");
         assert_eq!(f.primary, "boom");
         assert_eq!(f.severity, "ERROR");
+    }
+
+    #[test]
+    fn prepare_and_describe_reads_parse_complete_and_row_description() {
+        let mut stream = wire(b'1', b"");
+        stream.extend_from_slice(&wire(b'Z', b"I"));
+        stream.extend_from_slice(&wire(b't', &[0, 0]));
+        stream.extend_from_slice(&wire(b'T', &row_desc_body(1)));
+        stream.extend_from_slice(&wire(b'Z', b"I"));
+        let mut c = conn_with(stream);
+        let fields = c.prepare_and_describe("select 1").expect("describe ok");
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].name, "c0");
+        assert!(!c.is_dead());
+    }
+
+    #[test]
+    fn prepare_and_describe_returns_parse_error_diag() {
+        let mut stream = wire(b'E', b"SERROR\0C42601\0Mparse failed\0\0");
+        stream.extend_from_slice(&wire(b'Z', b"I"));
+        let mut c = conn_with(stream);
+        let r = c.prepare_and_describe("bad").expect_err("parse error");
+        assert_eq!(r.status, ExecStatus::Error);
+        assert_eq!(
+            r.diag.as_ref().map(|d| d.primary.as_str()),
+            Some("parse failed")
+        );
+        assert!(!c.is_dead());
+    }
+
+    // ------------------------------------------- extended query encoding
+
+    #[test]
+    fn extended_wire_encoding_matches_libpq() {
+        let (mut c, rx) = conn_recording(Vec::new());
+        c.send_prepare("s1", "SELECT $1").unwrap();
+        let expected = [expect_parse("s1", "SELECT $1"), sync_msg()].concat();
+        assert_eq!(sent(&rx), expected);
+
+        c.send_query_params("SELECT $1, $2", &[Some("foo"), Some("bar")])
+            .unwrap();
+        // Parse always declares 0 parameter types (libpq passes paramTypes
+        // NULL); Bind carries the text params; Describe is the unnamed
+        // portal; Execute maxrows 0; then Sync outside pipeline.
+        let expected = [
+            expect_parse("", "SELECT $1, $2"),
+            expect_bind("", "", &[Some("foo"), Some("bar")]),
+            expect_describe_portal(),
+            expect_execute(),
+            sync_msg(),
+        ]
+        .concat();
+        assert_eq!(sent(&rx), expected);
+
+        c.send_query_prepared("s2", &[Some("x"), None, Some("")])
+            .unwrap();
+        let expected = [
+            expect_bind("", "s2", &[Some("x"), None, Some("")]),
+            expect_describe_portal(),
+            expect_execute(),
+            sync_msg(),
+        ]
+        .concat();
+        assert_eq!(sent(&rx), expected);
+
+        c.send_close_prepared("s2").unwrap();
+        assert_eq!(sent(&rx), [close_stmt("s2"), sync_msg()].concat());
+    }
+
+    #[test]
+    fn pipeline_sends_omit_sync_and_queue_commands() {
+        let (mut c, rx) = conn_recording(Vec::new());
+        c.enter_pipeline().unwrap();
+        assert_eq!(c.pipeline, PipelineStatus::On);
+        c.send_prepare("s1", "SELECT 1").unwrap();
+        c.send_query_params("SELECT $1", &[Some("v")]).unwrap();
+        c.send_query_prepared("s1", &[]).unwrap();
+        c.send_close_prepared("s1").unwrap();
+        let out = sent(&rx);
+        let expected = [
+            expect_parse("s1", "SELECT 1"),
+            expect_parse("", "SELECT $1"),
+            expect_bind("", "", &[Some("v")]),
+            expect_describe_portal(),
+            expect_execute(),
+            expect_bind("", "s1", &[]),
+            expect_describe_portal(),
+            expect_execute(),
+            close_stmt("s1"),
+        ]
+        .concat();
+        assert_eq!(out, expected);
+        // No Sync was emitted by any command send.
+        assert!(!out.windows(5).any(|w| w == msg(b'S', &[])));
+        c.send_pipeline_sync().unwrap();
+        assert_eq!(sent(&rx), sync_msg());
+        c.send_flush_request().unwrap();
+        assert_eq!(sent(&rx), msg(b'H', &[]));
+        // Outside pipeline a Sync is rejected without writing anything.
+        c.exit_pipeline();
+        assert_eq!(
+            c.send_pipeline_sync().unwrap_err(),
+            "cannot send pipeline when not in pipeline mode"
+        );
+        assert!(sent(&rx).is_empty());
+    }
+
+    #[test]
+    fn pipeline_get_result_sequence_matches_libpq() {
+        let mut stream = Vec::new();
+        // Command 1 response: ParseComplete, BindComplete, RowDescription,
+        // DataRow "1", CommandComplete.
+        stream.extend_from_slice(&wire(b'1', b""));
+        stream.extend_from_slice(&wire(b'2', b""));
+        stream.extend_from_slice(&wire(b'T', &row_desc_body(1)));
+        let mut row1 = vec![0, 1];
+        row1.extend_from_slice(&1i32.to_be_bytes());
+        row1.push(b'1');
+        stream.extend_from_slice(&wire(b'D', &row1));
+        stream.extend_from_slice(&wire(b'C', b"SELECT 1\0"));
+        // Command 2 response.
+        stream.extend_from_slice(&wire(b'1', b""));
+        stream.extend_from_slice(&wire(b'2', b""));
+        stream.extend_from_slice(&wire(b'T', &row_desc_body(1)));
+        let mut row2 = vec![0, 1];
+        row2.extend_from_slice(&1i32.to_be_bytes());
+        row2.push(b'2');
+        stream.extend_from_slice(&wire(b'D', &row2));
+        stream.extend_from_slice(&wire(b'C', b"SELECT 1\0"));
+        // Sync response.
+        stream.extend_from_slice(&wire(b'Z', b"I"));
+
+        let (mut c, _rx) = conn_recording(stream);
+        c.enter_pipeline().unwrap();
+        c.send_query_params("SELECT $1", &[Some("1")]).unwrap();
+        c.send_query_params("SELECT $1", &[Some("2")]).unwrap();
+        c.send_pipeline_sync().unwrap();
+
+        let r = c.pipeline_get_result().unwrap().unwrap();
+        assert_eq!(r.status, ExecStatus::TuplesOk);
+        assert_eq!(r.rows, vec![vec![Some(b"1".to_vec())]]);
+        // Terminating NULL between pipeline commands.
+        assert!(c.pipeline_get_result().unwrap().is_none());
+        let r = c.pipeline_get_result().unwrap().unwrap();
+        assert_eq!(r.rows, vec![vec![Some(b"2".to_vec())]]);
+        assert!(c.pipeline_get_result().unwrap().is_none());
+        // Sync result has no following NULL before the next result/idle.
+        let r = c.pipeline_get_result().unwrap().unwrap();
+        assert_eq!(r.status, ExecStatus::PipelineSync);
+        assert_eq!(c.pipeline, PipelineStatus::On);
+        assert!(c.pipeline_get_result().unwrap().is_none());
+    }
+
+    #[test]
+    fn pipeline_error_synthesizes_aborted_results_until_sync() {
+        let mut stream = Vec::new();
+        // First command fails.
+        stream.extend_from_slice(&wire(b'E', b"SERROR\0C42601\0Mbind failed\0\0"));
+        // Second command was discarded by the server; only the Sync's
+        // ReadyForQuery arrives after the error.
+        stream.extend_from_slice(&wire(b'Z', b"I"));
+        let (mut c, _rx) = conn_recording(stream);
+        c.enter_pipeline().unwrap();
+        c.send_query_params("SELECT $1", &[Some("1")]).unwrap();
+        c.send_query_params("SELECT $1", &[Some("2")]).unwrap();
+        c.send_pipeline_sync().unwrap();
+
+        let r = c.pipeline_get_result().unwrap().unwrap();
+        assert_eq!(r.status, ExecStatus::Error);
+        assert_eq!(
+            r.diag.as_ref().map(|d| d.primary.as_str()),
+            Some("bind failed")
+        );
+        assert_eq!(c.pipeline, PipelineStatus::Aborted);
+        // Next PQgetResult returns NULL while advancing to the next queued
+        // command, which is synthesized as PIPELINE_ABORTED without reading.
+        assert!(c.pipeline_get_result().unwrap().is_none());
+        let r = c.pipeline_get_result().unwrap().unwrap();
+        assert_eq!(r.status, ExecStatus::PipelineAborted);
+        assert!(c.pipeline_get_result().unwrap().is_none());
+        // Sync reads the real ReadyForQuery and clears the aborted state.
+        let r = c.pipeline_get_result().unwrap().unwrap();
+        assert_eq!(r.status, ExecStatus::PipelineSync);
+        assert_eq!(c.pipeline, PipelineStatus::On);
+        assert!(c.pipeline_get_result().unwrap().is_none());
+    }
+
+    #[test]
+    fn pipeline_parse_and_close_complete_without_waiting_for_sync() {
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&wire(b'1', b""));
+        stream.extend_from_slice(&wire(b'Z', b"I"));
+        let (mut c, _rx) = conn_recording(stream);
+        c.enter_pipeline().unwrap();
+        c.send_prepare("s1", "SELECT 1").unwrap();
+        c.send_pipeline_sync().unwrap();
+        let r = c.pipeline_get_result().unwrap().unwrap();
+        assert_eq!(r.status, ExecStatus::CommandOk);
+        assert!(r.force_status);
+        assert!(c.pipeline_get_result().unwrap().is_none());
+        let r = c.pipeline_get_result().unwrap().unwrap();
+        assert_eq!(r.status, ExecStatus::PipelineSync);
+    }
+
+    #[test]
+    fn pipeline_sync_exec_errors_accumulate_until_queue_drains() {
+        let (mut c, _rx) = conn_recording(Vec::new());
+        c.enter_pipeline().unwrap();
+        assert_eq!(
+            c.sync_exec_error(),
+            "synchronous command execution functions are not allowed in pipeline mode\n"
+        );
+        // Queue empty so the previous message is cleared each time.
+        assert_eq!(
+            c.sync_exec_error(),
+            "synchronous command execution functions are not allowed in pipeline mode\n"
+        );
+        assert!(!c.queue_is_empty() == false);
+        c.send_prepare("s", "SELECT 1").unwrap();
+        assert!(!c.queue_is_empty());
+        let first = c.sync_exec_error();
+        assert_eq!(first.lines().count(), 1);
+        let second = c.sync_exec_error();
+        assert_eq!(second.lines().count(), 2);
+        assert_eq!(c.error_message(), second);
+    }
+
+    #[test]
+    fn bind_body_empty_and_null_params() {
+        let b = bind_body("p", "s", &[Some(""), None, Some("a b")]);
+        // portal p\0, stmt s\0, 0 format codes, 3 params: len 0, -1, len 3.
+        let mut expected = b"p\0s\0".to_vec();
+        expected.extend_from_slice(&0u16.to_be_bytes());
+        expected.extend_from_slice(&3u16.to_be_bytes());
+        expected.extend_from_slice(&0i32.to_be_bytes());
+        expected.extend_from_slice(&(-1i32).to_be_bytes());
+        expected.extend_from_slice(&3i32.to_be_bytes());
+        expected.extend_from_slice(b"a b");
+        expected.extend_from_slice(&1u16.to_be_bytes());
+        expected.extend_from_slice(&0u16.to_be_bytes());
+        assert_eq!(b, expected);
     }
 }

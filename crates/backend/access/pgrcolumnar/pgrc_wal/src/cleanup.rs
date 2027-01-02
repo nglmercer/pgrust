@@ -7,7 +7,9 @@ use pgrc_am::probe::{ClogTxnProbe, StandbyTempProbe};
 use pgrc_am::{catalog, dirpath};
 use pgrc_format::dirlayout::parse_table_dir_name;
 use pgrc_format::wal::{DirLoc, InstallRec, PublishRec, ReclaimRec};
-use pgrc_write::cleanup::{cleanup_dir_keeping, forget_swept, note_swept, parse_temp_fxid};
+use pgrc_write::cleanup::{
+    cleanup_dir_keeping_with_stamp, forget_swept, note_swept, parse_temp_fxid,
+};
 use pgrc_write::walsink::{Apply, WalSink};
 use pgrc_write::wvfs::{RealVfs, WriteVfs};
 use pgrc_write::{WriteError, WriteResult};
@@ -109,6 +111,9 @@ impl WalSink for RegisterSink {
     fn publish(&mut self, _: &PublishRec, _: Apply<'_>) -> WriteResult<()> {
         not_logged()
     }
+    fn publish_gen(&mut self, _: pgrc_format::wal::WalGen, _: Apply<'_>) -> WriteResult<()> {
+        not_logged()
+    }
     fn install(&mut self, _: &InstallRec, _: Apply<'_>) -> WriteResult<()> {
         not_logged()
     }
@@ -142,7 +147,21 @@ fn clean(d: &TableDir, probe: &ClogTxnProbe) -> PgResult<()> {
         Default::default()
     };
     probe.take_error()?;
-    let r = cleanup_dir_keeping(&mut RealVfs, &mut sink, &d.path, probe, &held);
+    let mut vfs = RealVfs;
+    let recovery_stamp =
+        match pgrc_write::publish::effective_manifest(&mut vfs, &d.path, probe, None)
+            .map_err(pgrc_am::write_error)?
+        {
+            Some(m) => pgrc_am::walgen::recovery_stamp_for(
+                &d.path,
+                m.header.gen,
+                m.header.publisher_fxid,
+                m.header.prev_gen,
+            ),
+            None => None,
+        };
+    let r =
+        cleanup_dir_keeping_with_stamp(&mut vfs, &mut sink, &d.path, probe, &held, recovery_stamp);
     probe.take_error()?;
     r.map_err(pgrc_am::write_error)?;
     if catalog::is_live() {
@@ -162,12 +181,15 @@ fn warn(what: &str, e: &PgError) {
     );
 }
 
-/// The restartpoint sweep and the end-of-recovery cleanup never run at once, since the cleanup's unlinks expect no
-/// other remover; `true` once the cleanup began, after which no sweep runs.
-static RECOVERY_ENDED: Mutex<bool> = Mutex::new(false);
+pgsync::process_global! {
+    /// The restartpoint sweep and the end-of-recovery cleanup never run at once, since the cleanup's unlinks expect no
+    /// other remover; `true` once the cleanup began, after which no sweep runs.
+    static RECOVERY_ENDED: Mutex<bool> = Mutex::new(false);
+}
 
 pub fn pgrc_startup(_: mcx::Mcx<'_>) -> PgResult<()> {
     *pgsync::lock(&RECOVERY_ENDED) = false;
+    pgrc_am::walgen::clear_recovery_stamps();
     forget_swept();
     Ok(())
 }
@@ -192,6 +214,7 @@ pub fn pgrc_cleanup() {
             warn(&d.path, &e);
         }
     }
+    pgrc_am::walgen::clear_recovery_stamps();
 }
 
 /// No WAL, and nothing registered for sync: an unlink a crash loses leaves a dead temp for the next pass. Without hot

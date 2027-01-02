@@ -23,6 +23,7 @@ pub(crate) fn with_view<R>(f: impl FnOnce(&View<'_>) -> R) -> R {
         fence_reason: pgsync::lock(&SHARED.fence_reason).clone(),
         write_wedged: crate::liveness::write_wedged(now, limits.wedge_ms, external_wedged),
         limits,
+        ha_lease: crate::ha::status_snapshot(),
     };
     f(&v)
 }
@@ -37,12 +38,15 @@ struct Route {
     job: Option<(JobKind, bool, u64)>,
 }
 
-const ROUTES: [Route; 11] = [
+const ROUTES: [Route; 12] = [
     Route { method: "GET", path: "/v1/status", job: None },
     Route { method: "GET", path: "/v1/role", job: None },
     Route { method: "GET", path: "/v1/probe/startup", job: None },
     Route { method: "GET", path: "/v1/probe/ready", job: None },
     Route { method: "GET", path: "/v1/probe/live", job: None },
+    // Native Prometheus text exposition over the same mTLS listener; read-only
+    // and covered by the same trusted-client-certificate policy as /v1/status.
+    Route { method: "GET", path: "/metrics", job: None },
     Route { method: "POST", path: "/v1/config/check", job: Some((JobKind::ConfigCheck, false, 30)) },
     Route { method: "POST", path: "/v1/config/apply", job: Some((JobKind::ConfigApply, true, 60)) },
     Route { method: "POST", path: "/v1/promote", job: Some((JobKind::Promote, true, 120)) },
@@ -67,6 +71,7 @@ pub(crate) fn handle(req: &Request, identities: &[String]) -> Response {
             "/v1/role" => Response::json(200, status::render_role(v)),
             "/v1/probe/startup" => probe(probes::startup(v)),
             "/v1/probe/ready" => probe(probes::ready(v)),
+            "/metrics" => Response::metrics(200, crate::metrics::render(v)),
             _ => probe(probes::live(v)),
         }),
         Some((kind, admin, timeout_s)) => {

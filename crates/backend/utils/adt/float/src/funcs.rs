@@ -836,7 +836,9 @@ pub fn dacosh(arg1: f64) -> PgResult<f64> {
 }
 
 pub fn datanh(arg1: f64) -> PgResult<f64> {
-    if !(-1.0..=1.0).contains(&arg1) {
+    // C (float.c datanh): nothing is out of range only for values in [-1, 1],
+    // except NaN, which passes through (atanh(NaN) returns NaN).
+    if !arg1.is_nan() && !(-1.0..=1.0).contains(&arg1) {
         return Err(input_out_of_range().into());
     }
     Ok(if arg1 == -1.0 {

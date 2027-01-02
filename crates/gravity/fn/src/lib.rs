@@ -13,7 +13,7 @@
 //! is 0/1, `u32` (oid, xid, cid) zero-extends, `u64` is the bits, floats are `to_bits`.
 #![allow(clippy::missing_safety_doc, clippy::not_unsafe_ptr_arg_deref)]
 
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use gravity_abi::{word, PtrWord, Word};
 
 use adt_datetime::Interval;
@@ -134,10 +134,73 @@ pub enum ArgKind {
 
 /// The dynamic entry: slot, region, collation, the resolved types (one per `Shim.tyargs`), arguments.
 pub type DynShim = fn(*mut ErrSlot, *mut Region, u32, &[u32], &[Arg]) -> Ret;
+/// A shim entry point with its typed ABI erased: `extern "C-unwind" fn(...) -> Ret` differing
+/// only in the shim's argument list. It is stored for its code address only and never called as
+/// `fn()`; `Shim::addr()` exposes the address as a `usize` for hosts/kernels to cast back to the
+/// shim's typed signature.
 pub type RawFn = unsafe extern "C-unwind" fn();
 
+/// A shim's type-erased entry-point code address.
 #[derive(Clone, Copy)]
 pub struct Addr(pub RawFn);
+
+/// A function pointer, a data pointer, and `usize` must share a representation for `Addr::from_fn`
+/// and `Shim::addr` to round-trip the code address; all supported pgrust targets are 64-bit.
+const _: () = assert!(
+    core::mem::size_of::<RawFn>() == core::mem::size_of::<*const ()>(),
+    "RawFn must have the same size as a code pointer"
+);
+
+impl Addr {
+    /// The single audited raw-ABI constructor: type-erase a shim entry point's code address into
+    /// `Addr`. Generated `catalog.rs` entries and the hand-written `text.rs` twins call this with
+    /// `shim_fn as extern "C-unwind" fn(...) -> Ret as *const ()`, so rustc checks the function
+    /// item against the generated shim signature and all per-entry `transmute`s disappear.
+    ///
+    /// # Safety invariant (audited caller contract)
+    ///
+    /// `code` must be the code address of a function with the shim ABI
+    /// `extern "C-unwind" fn(*mut ErrSlot, ...) -> Ret`, produced by casting a real function item
+    /// to its exact typed `extern "C-unwind" fn(...) -> Ret` signature and then to `*const ()`.
+    /// The stored `RawFn` is only ever read as an integer address via `Shim::addr()`; callers cast
+    /// that address back to the shim's typed signature before invoking it. Casting a function
+    /// pointer to `*const ()` and transmuting the code pointer to another function-pointer type
+    /// preserves the address on all supported targets (pinned by the `size_of` assertion above).
+    #[inline(always)]
+    pub const fn from_fn(code: *const ()) -> Addr {
+        // SAFETY: the caller contract above guarantees `code` is a valid shim entry-point
+        // address obtained from a typed function pointer; converting between function pointers
+        // and code data pointers preserves the address, and the erased pointer is never invoked
+        // through `RawFn`.
+        Addr(unsafe { core::mem::transmute::<*const (), RawFn>(code) })
+    }
+}
+
+#[cfg(test)]
+mod addr_tests {
+    use super::{Addr, ErrSlot, Ret};
+
+    extern "C-unwind" fn sample(_e: *mut ErrSlot, value: i64) -> Ret {
+        Ret {
+            val: value + 2,
+            status: super::OK,
+        }
+    }
+
+    type SampleFn = extern "C-unwind" fn(*mut ErrSlot, i64) -> Ret;
+
+    static SAMPLE: Addr = Addr::from_fn(sample as SampleFn as *const ());
+
+    #[test]
+    fn from_fn_round_trips_the_typed_entry_point() {
+        let expected = sample as SampleFn as *const () as usize;
+        assert_eq!(SAMPLE.0 as *const () as usize, expected);
+        // SAFETY: SAMPLE was built from `sample`'s typed `SampleFn` address above.
+        let f: SampleFn = unsafe { core::mem::transmute(SAMPLE.0) };
+        let mut slot = ErrSlot::NONE;
+        assert_eq!(f(&mut slot, 40).val, 42);
+    }
+}
 
 pub struct Shim {
     pub oid: u32,
@@ -246,22 +309,49 @@ impl View {
             "gravity_fn: an interval view of {} bytes",
             b.len()
         );
-        b[..16].try_into().unwrap()
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&b[..16]);
+        out
     }
 
     #[inline(always)]
     pub fn interval(self) -> Interval {
+        let b = self.interval_bytes();
+        Interval {
+            time: i64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+            day: i32::from_ne_bytes([b[8], b[9], b[10], b[11]]),
+            month: i32::from_ne_bytes([b[12], b[13], b[14], b[15]]),
+        }
+    }
+
+    /// A fixed `timetz` image (typlen 12: 8-byte `time`, 4-byte `zone`) read
+    /// field-wise without forming a `&TimeTzADT` over the 12 stored bytes.
+    #[inline(always)]
+    pub fn timetz(self) -> adt_date::TimeTzADT {
         let b = self.bytes();
         assert!(
-            b.len() >= 16,
-            "gravity_fn: an interval view of {} bytes",
+            b.len() >= 12,
+            "gravity_fn: a timetz view of {} bytes",
             b.len()
         );
-        Interval {
-            time: i64::from_ne_bytes(b[..8].try_into().unwrap()),
-            day: i32::from_ne_bytes(b[8..12].try_into().unwrap()),
-            month: i32::from_ne_bytes(b[12..16].try_into().unwrap()),
+        adt_date::TimeTzADT {
+            time: i64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+            zone: i32::from_ne_bytes([b[8], b[9], b[10], b[11]]),
         }
+    }
+
+    /// Whether this image view's first byte is a plain 4-byte-header varlena
+    /// tag (the safe slice twin of `VARATT_IS_4B_U`).
+    #[inline(always)]
+    pub fn varlena_is_plain(self) -> bool {
+        crate::shims::raw::image_is_plain(self.bytes())
+    }
+
+    /// Whether this image view's first byte is a 1-byte-header varlena tag
+    /// (the safe slice twin of `VARATT_IS_1B`).
+    #[inline(always)]
+    pub fn varlena_is_short(self) -> bool {
+        crate::shims::raw::image_is_short(self.bytes())
     }
 
     #[inline]
@@ -278,6 +368,35 @@ impl View {
         NameData {
             data: self.name64(),
         }
+    }
+}
+
+/// Per-shim thread-local `fn_extra` storage (the generated shims' safe replacement for a
+/// raw `UnsafeCell<Option<T>>` cell). A shim body runs inside [`ShimExtra::with_slot`], which
+/// holds the `RefCell` mutable borrow for the whole call, so the slot operations
+/// (`is_some`, `replace`, `as_mut`, `as_ref`) are ordinary safe accesses. A re-entrant call
+/// to the same shim on the same thread panics at the borrow instead of aliasing the slot.
+pub struct ShimExtra<T> {
+    cell: RefCell<Option<T>>,
+}
+
+impl<T> ShimExtra<T> {
+    pub const fn new() -> Self {
+        Self {
+            cell: RefCell::new(None),
+        }
+    }
+
+    #[inline]
+    pub fn with_slot<R>(&self, f: impl FnOnce(&mut Option<T>) -> R) -> R {
+        let mut slot = self.cell.borrow_mut();
+        f(&mut slot)
+    }
+}
+
+impl<T> Default for ShimExtra<T> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -316,8 +435,9 @@ impl Region {
         if (end as usize).wrapping_sub(cur as usize) < n || cur as usize > end as usize {
             return None;
         }
-        // SAFETY: `cur + n <= end` inside the caller's live region.
-        self.cur = word(unsafe { cur.add(n) });
+        // `cur + n <= end` is checked above; wrapping_add keeps the pointer
+        // arithmetic safe even if that invariant were ever violated.
+        self.cur = word(cur.wrapping_add(n));
         Some(cur)
     }
 
@@ -330,10 +450,14 @@ impl Region {
         if h.is_null() {
             return None;
         }
-        // SAFETY: only `set_spill_hook` stores the pointer, from a `SpillHook`.
-        let hook = unsafe { core::mem::transmute::<*mut (), SpillHook>(h) };
-        // SAFETY: `self` is a live region; the hook moves it only when it is one it registered.
-        if unsafe { hook(self, n) } {
+        // SAFETY: only `set_spill_hook` stores the pointer, from a `SpillHook`;
+        // `self` is a live region and the hook moves it only when it is one it
+        // registered.
+        let moved = unsafe {
+            let hook = core::mem::transmute::<*mut (), SpillHook>(h);
+            hook(self, n)
+        };
+        if moved {
             self.bump(n)
         } else {
             None
@@ -437,71 +561,73 @@ fn no_space() -> Ret {
 /// into the region; `val` is its address.
 #[inline]
 pub fn region_copy(r: *mut Region, image: &[u8]) -> Ret {
-    // SAFETY: the region is the caller's, live for the call.
-    let region = unsafe { &mut *r };
-    match region.reserve(image.len()) {
-        Some(p) => {
-            // SAFETY: `p` has `image.len()` bytes reserved.
-            unsafe { core::ptr::copy_nonoverlapping(image.as_ptr(), p, image.len()) };
-            ok(p as i64)
+    // SAFETY: the region is the caller's, live for the call; `reserve` returns
+    // `image.len()` bytes of it, and `image` is a live slice copied into them.
+    unsafe {
+        let region = &mut *r;
+        match region.reserve(image.len()) {
+            Some(p) => {
+                core::ptr::copy_nonoverlapping(image.as_ptr(), p, image.len());
+                ok(p as i64)
+            }
+            None => no_space(),
         }
-        None => no_space(),
     }
 }
 
 #[inline]
 pub fn region_payload(r: *mut Region, payload: &[u8]) -> Ret {
-    // SAFETY: as `region_copy`.
-    let region = unsafe { &mut *r };
-    let n = payload.len() + 4;
-    match region.reserve(n) {
-        Some(p) => {
-            // SAFETY: `p` has `n` bytes reserved.
-            unsafe {
+    // SAFETY: as `region_copy`; `reserve` returns `payload.len() + 4` bytes,
+    // written as a 4B varlena header and its live payload slice.
+    unsafe {
+        let region = &mut *r;
+        let n = payload.len() + 4;
+        match region.reserve(n) {
+            Some(p) => {
                 p.cast::<[u8; 4]>()
                     .write_unaligned(datum::set_varsize_4b(n));
                 core::ptr::copy_nonoverlapping(payload.as_ptr(), p.add(4), payload.len());
+                ok(p as i64)
             }
-            ok(p as i64)
+            None => no_space(),
         }
-        None => no_space(),
     }
 }
 
 #[inline]
 pub fn region_payload2(r: *mut Region, a: &[u8], b: &[u8]) -> Ret {
-    // SAFETY: as `region_copy`.
-    let region = unsafe { &mut *r };
-    let n = a.len() + b.len() + 4;
-    match region.reserve(n) {
-        Some(p) => {
-            // SAFETY: `p` has `n` bytes reserved.
-            unsafe {
+    // SAFETY: as `region_copy`; `reserve` returns `a.len() + b.len() + 4`
+    // bytes, written as a 4B varlena header followed by both live slices.
+    unsafe {
+        let region = &mut *r;
+        let n = a.len() + b.len() + 4;
+        match region.reserve(n) {
+            Some(p) => {
                 p.cast::<[u8; 4]>()
                     .write_unaligned(datum::set_varsize_4b(n));
                 core::ptr::copy_nonoverlapping(a.as_ptr(), p.add(4), a.len());
                 core::ptr::copy_nonoverlapping(b.as_ptr(), p.add(4 + a.len()), b.len());
+                ok(p as i64)
             }
-            ok(p as i64)
+            None => no_space(),
         }
-        None => no_space(),
     }
 }
 
 #[inline]
 pub fn region_cstring(r: *mut Region, bytes: &[u8]) -> Ret {
-    // SAFETY: as `region_copy`.
-    let region = unsafe { &mut *r };
-    match region.reserve(bytes.len() + 1) {
-        Some(p) => {
-            // SAFETY: `p` has `len + 1` bytes reserved.
-            unsafe {
+    // SAFETY: as `region_copy`; `reserve` returns `bytes.len() + 1` bytes,
+    // written with the live slice plus its NUL terminator.
+    unsafe {
+        let region = &mut *r;
+        match region.reserve(bytes.len() + 1) {
+            Some(p) => {
                 core::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
                 p.add(bytes.len()).write(0);
+                ok(p as i64)
             }
-            ok(p as i64)
+            None => no_space(),
         }
-        None => no_space(),
     }
 }
 
@@ -509,16 +635,17 @@ pub fn region_cstring(r: *mut Region, bytes: &[u8]) -> Ret {
 /// any header form), -2 a NUL-terminated cstring, n a fixed-size type; copied into the region.
 #[inline]
 pub fn region_datum(r: *mut Region, p: *const u8, typlen: i32) -> Ret {
-    // SAFETY: the pointer is the typed body's result, live for the call.
-    let n = unsafe {
-        match typlen {
+    // SAFETY: `p` is the typed body's result, live for the call, and readable
+    // for the `typlen`-derived `n` bytes; `region_copy` copies that bounded slice.
+    let image = unsafe {
+        let n = match typlen {
             -1 => types_tuple::varatt::varsize_any(p),
             -2 => core::ffi::CStr::from_ptr(p.cast()).to_bytes().len() + 1,
             n => n as usize,
-        }
+        };
+        core::slice::from_raw_parts(p, n)
     };
-    // SAFETY: `n` bytes are readable at `p` per the typlen contract.
-    region_copy(r, unsafe { core::slice::from_raw_parts(p, n) })
+    region_copy(r, image)
 }
 
 /// A payload view rebuilt as a 4-byte-header image in the scratch context — for the few bodies
@@ -623,40 +750,44 @@ fn caught(payload: Box<dyn core::any::Any + Send>) -> Box<PgError> {
 }
 
 /// The payload of the varlena at `datum` in any header form handed to `f`: a short or plain image in place, a compressed inline or external one detoasted into the scratch context for the call. # Safety — `datum` is a live varlena.
+#[inline(always)]
 pub unsafe fn with_payload<R>(
     datum: *const u8,
     f: impl FnOnce(&[u8]) -> R,
 ) -> Result<R, Box<PgError>> {
-    guarded(|| payload_of(datum, f))
-}
-
-/// # Safety — As `with_payload`.
-#[inline(always)]
-unsafe fn payload_of<R>(datum: *const u8, f: impl FnOnce(&[u8]) -> R) -> Result<R, Box<PgError>> {
-    let b0 = *datum;
-    if b0 & 1 != 0 && b0 != 1 {
-        return Ok(f(core::slice::from_raw_parts(
-            datum.add(1),
-            (b0 >> 1) as usize - 1,
-        )));
-    }
-    if b0 & 3 == 0 {
-        let w = datum.cast::<u32>().read_unaligned();
-        return Ok(f(core::slice::from_raw_parts(
-            datum.add(4),
-            (w >> 2) as usize - 4,
-        )));
-    }
-    let raw = core::slice::from_raw_parts(datum, types_tuple::varatt::varsize_any(datum));
-    let mut out = Err(None);
-    with_scratch(|mcx| {
-        out = match detoast::detoast_attr(mcx, raw) {
-            Ok(flat) => Ok(f(&flat[4..])),
-            Err(e) => Err(Some(e)),
-        };
-        ok(0)
-    });
-    out.map_err(|e| e.expect("the detoast's error"))
+    guarded(|| {
+        let b0 = *datum;
+        if b0 & 1 != 0 && b0 != 1 {
+            return Ok(f(core::slice::from_raw_parts(
+                datum.add(1),
+                (b0 >> 1) as usize - 1,
+            )));
+        }
+        if b0 & 3 == 0 {
+            let w = datum.cast::<u32>().read_unaligned();
+            return Ok(f(core::slice::from_raw_parts(
+                datum.add(4),
+                (w >> 2) as usize - 4,
+            )));
+        }
+        let raw = core::slice::from_raw_parts(datum, types_tuple::varatt::varsize_any(datum));
+        let mut out = Err(None);
+        with_scratch(|mcx| {
+            out = match detoast::detoast_attr(mcx, raw) {
+                Ok(flat) => Ok(f(&flat[4..])),
+                Err(e) => Err(Some(e)),
+            };
+            ok(0)
+        });
+        out.map_err(|e| {
+            e.unwrap_or_else(|| {
+                Box::new(PgError::error(
+                    // alloc: Cold
+                    "gravity_fn: detoast failed without an error",
+                ))
+            })
+        })
+    })
 }
 
 /// The datum types the shims and `FmgrCall` speak (a kernel names them through this crate, never `datum` itself).
